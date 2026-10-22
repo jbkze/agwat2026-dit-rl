@@ -156,7 +156,9 @@ def main() -> None:
     batch.add_argument("action", choices=["check", "run"])
     batch.add_argument("selection", nargs="*", help="run: stages and/or experiment names")
     batch.add_argument("--max-agents", type=int, default=256, help="agents per group at most")
-    batch.add_argument("--envs-per-agent", type=int, default=16)
+    batch.add_argument("--envs-per-agent", type=int, default=1,
+                       help="1 collects as stable-baselines3 does; more changed learning "
+                            "with the stepwise reward")
     batch.set_defaults(func=cmd_batch)
 
     args = parser.parse_args()

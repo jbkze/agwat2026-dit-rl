@@ -1,6 +1,6 @@
 """Training many agents side by side on one BatchEnv.
 
-The agents of a group share features, actions, decision interval and PPO settings, and may differ in site budget, budget handling, reward, penalty, training years, observation scaling and seed. Each agent gets `envs_per_agent` environments, and a rollout collects `n_steps` samples per agent across them, so the size of an update is the same as with stable-baselines3 and one environment.
+The agents of a group share features, actions, decision interval and PPO settings, and may differ in site budget, budget handling, reward, penalty, training years, observation scaling and seed. Each agent gets `envs_per_agent` environments, and a rollout collects `n_steps` samples per agent across them, so the size of an update is the same as with stable-baselines3 and one environment. The default is one environment per agent, as in the campaign: with 16, DRL1 with the stepwise reward learned less in Tunis (8.54 against 9.70 t/ha at 500 mm, 10 seeds), with one it matched stable-baselines3 (9.67). The speed comes from the number of agents in a group, not from environments per agent.
 
 The rules are those of ditrl.drl, per agent: training stops once the mean yield of the training seasons finished in a block of `block_steps` steps has not beaten the best earlier block by more than `tolerance` for `patience` blocks (never before `min_steps`, at the latest at `max_steps`), a stopped agent is frozen and the policy after its last update is the one tested, and every `eval_every` steps the policy is run on the validation years with deterministic actions for the learning curve.
 """
@@ -48,7 +48,7 @@ class Group:
     ppo: PPOConfig
     training: dict                     # block_steps, tolerance, patience, min_steps, max_steps
     eval_every: int
-    envs_per_agent: int = 16
+    envs_per_agent: int = 1      # as stable-baselines3 collects: one environment per agent
     depths: list[float] | None = None
     max_depth: float | None = None
     prices: dict = field(default_factory=dict)
