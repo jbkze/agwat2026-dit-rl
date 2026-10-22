@@ -372,6 +372,26 @@ def _advance(state, crop, weather, in_window, harvest_today, last_day, t_now, fi
                 t_now[b] = t + 1
 
 
+@njit(parallel=True, cache=True)
+def _run_schedules(state, crop, weather, in_window, harvest_today, last_day, t_now, finished,
+                   schedules, prof0, soil, field_season, field_fallow, irr, co2, evap_time_steps,
+                   water_storage, water_flux, crop_growth, water_stress, final):
+    """Every season to its end, with schedules[b, t] mm on day t (0 mm after the schedule)."""
+    for b in prange(state.shape[0]):
+        while not finished[b]:
+            t = t_now[b]
+            depth = 0.0
+            if t < schedules.shape[1]:
+                depth = schedules[b, t]
+            done = _day(state[b], crop[b], t, weather[b, t], in_window[b, t], harvest_today[b, t],
+                        last_day[b, t], depth, prof0, soil, field_season, field_fallow, irr,
+                        co2[b, 0], co2[b, 1], evap_time_steps, water_storage[b, 0],
+                        water_flux[b, 0], crop_growth[b, 0], water_stress[b, 0], final[b])
+            finished[b] = done
+            if not done:
+                t_now[b] = t + 1
+
+
 # --- batch setup -------------------------------------------------------------------------------
 def _state_dtype(cond) -> np.dtype:
     fields = []
@@ -479,7 +499,10 @@ def _season_arrays(model, state_dtype, crop_dtype) -> dict[str, np.ndarray]:
     arrays = {
         "state": state,
         "crop": crop,
-        "weather": np.array(model._weather[:steps, :4], dtype=np.float64)[None],
+        # all days of the simulation period, so that a forecast may look past the last step
+        "weather": np.array(model._weather[:len(span), :4], dtype=np.float64)[None],
+        "day_of_month": np.asarray(span.day[:steps], np.float64)[None],
+        "month": np.asarray(span.month[:steps], np.float64)[None],
         "in_window": np.asarray((planting <= span[:-1]) & (span[:-1] <= harvest))[None],
         "harvest_today": np.asarray(span[1:] == harvest)[None],
         "last_day": np.asarray(span[1:] >= clock.simulation_end_date)[None],
@@ -491,6 +514,10 @@ def _season_arrays(model, state_dtype, crop_dtype) -> dict[str, np.ndarray]:
     }
     for name in OUTPUT_TABLES:
         arrays[name] = np.asarray(getattr(model._outputs, name), float)[None, :steps]
+    # the water fluxes of the last simulated day, which observations and rewards read
+    t = clock.time_step_counter
+    arrays["last_flux"] = (arrays["water_flux"][:, t - 1].copy() if t > 0
+                           else np.zeros_like(arrays["water_flux"][:, 0]))
     return arrays
 
 
@@ -499,9 +526,11 @@ class StartStates:
     started model of the fork (`ditrl.sites.SeasonStarts`, which also runs the first day); after
     that, starting a season means copying arrays."""
 
-    def __init__(self, site):
+    def __init__(self, site, models=None):
+        """`models(year)` gives the started model of a year; by default the site's
+        `SeasonStarts`, whose first day has already run without irrigation."""
         self.site = site
-        self._models = SeasonStarts(site)
+        self._models = models or SeasonStarts(site)
         self._first = None
         self._setup: dict | None = None
         self._dtypes: tuple | None = None
@@ -538,6 +567,24 @@ class StartStates:
                 if key in OUTPUT_TABLES and not batch.record_outputs:
                     continue
                 getattr(batch, key)[b] = value[0]
+            if not batch.record_outputs:
+                batch.water_flux[b, 0] = self.season(int(year))["last_flux"][0]
+
+    def table(self, years) -> dict[str, np.ndarray]:
+        """The starts of `years` stacked, one row per year, for `reset_rows` (no output tables)."""
+        parts = [self.season(int(y)) for y in years]
+        return {key: np.concatenate([p[key] for p in parts])
+                for key in parts[0] if key not in OUTPUT_TABLES}
+
+    @staticmethod
+    def reset_rows(batch: SeasonBatch, indices: np.ndarray, table: dict, rows: np.ndarray) -> None:
+        """Put the seasons `indices` back to the starts in `rows` of `table`, all at once."""
+        for key, values in table.items():
+            if key == "last_flux":
+                if not batch.record_outputs:
+                    batch.water_flux[indices, 0] = values[rows]
+            else:
+                getattr(batch, key)[indices] = values[rows]
 
 
 class SeasonBatch:
@@ -557,6 +604,7 @@ class SeasonBatch:
             n = len(self.state)
             for name, columns in zip(OUTPUT_TABLES, OUTPUT_COLUMNS):
                 setattr(self, name, np.zeros((n, 1, columns)))
+            self.water_flux[:, 0] = arrays["last_flux"]
 
     @property
     def outputs(self) -> dict[str, np.ndarray]:
@@ -569,6 +617,19 @@ class SeasonBatch:
                  int(days), self.prof, self.soil, self.field_season, self.field_fallow, self.irr,
                  self.co2, self.evap_time_steps, self.record_outputs, self.water_storage,
                  self.water_flux, self.crop_growth, self.water_stress, self.final)
+
+    def run_schedules(self, schedules: np.ndarray) -> None:
+        """Run every season to its end, with schedules[b, t] mm on day t of the simulation (the
+        fork's irrigation method 3 gives the same depths through method 5). Only without
+        recorded outputs."""
+        if self.record_outputs:
+            raise ValueError("run_schedules keeps no daily outputs")
+        _run_schedules(self.state, self.crop, self.weather, self.in_window, self.harvest_today,
+                       self.last_day, self.t_now, self.finished,
+                       np.ascontiguousarray(schedules, np.float64), self.prof, self.soil,
+                       self.field_season, self.field_fallow, self.irr, self.co2,
+                       self.evap_time_steps, self.water_storage, self.water_flux, self.crop_growth,
+                       self.water_stress, self.final)
 
     def state_of(self, b: int) -> dict[str, np.ndarray]:
         """Every number of the state of season b, as the fork's state fields."""
