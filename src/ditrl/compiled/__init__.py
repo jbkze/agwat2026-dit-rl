@@ -12,8 +12,9 @@ import contextlib
 
 import ditrl.sites  # noqa: F401  (sets the fork's DEVELOPMENT mode before aquacrop is imported)
 from aquacrop.timestep import run_single_timestep as daily_step
-from ditrl.compiled import (drainage, infiltration, irrigation, pre_irrigation,
-                            rainfall_partition, soil_evaporation)
+from ditrl.compiled import (capillary_rise, check_groundwater_table, drainage, groundwater_inflow,
+                            infiltration, irrigation, pre_irrigation, rainfall_partition,
+                            soil_evaporation)
 
 # name in the fork's daily step -> replacement with the fork's arguments
 PORTS = {
@@ -21,8 +22,11 @@ PORTS = {
     "drainage": drainage.call_from_fork,
     "rainfall_partition": rainfall_partition.call_from_fork,
     "infiltration": infiltration.call_from_fork,
+    "capillary_rise": capillary_rise.call_from_fork,
     "irrigation": irrigation.call_from_fork,
     "pre_irrigation": pre_irrigation.call_from_fork,
+    "groundwater_inflow": groundwater_inflow.call_from_fork,
+    "check_groundwater_table": check_groundwater_table.call_from_fork,
 }
 
 
