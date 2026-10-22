@@ -70,3 +70,83 @@ def round_digits(x, ndigits):
     if k == 0.0:
         return math.copysign(0.0, x)
     return k / scale
+
+
+# numpy's own arithmetic on numpy scalars and arrays, where the fork applies it in Python code.
+# round(x, n) on a numpy float64 is numpy's rounding, not CPython's: it differs from CPython's in
+# 37,264 of 500,000 values (scratch/check_math.py in the canopy and roots worktree).
+
+import numpy as np  # noqa: E402
+
+
+@njit(cache=True)
+def numpy_round(x, ndigits):
+    """round(x, ndigits) for a numpy float64 and ndigits >= 0, as numpy computes it: scale by a
+    power of ten, round to the nearest integer (halfway cases to even), scale back."""
+    scale = 1.0
+    for _ in range(ndigits):
+        scale *= 10.0
+    return np.rint(x * scale) / scale
+
+
+@njit(cache=True)
+def _block_sum(a, start, n):
+    """numpy's sum of a[start:start + n] for n <= 128, without further splitting."""
+    if n < 8:
+        res = 0.0
+        for i in range(start, start + n):
+            res += a[i]
+        return res
+    r = a[start:start + 8].copy()
+    i = 8
+    while i < n - (n % 8):
+        for j in range(8):
+            r[j] += a[start + i + j]
+        i += 8
+    res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+    while i < n:
+        res += a[start + i]
+        i += 1
+    return res
+
+
+@njit(cache=True)
+def numpy_sum(a):
+    """a.sum() of a contiguous float64 array as numpy computes it: pairwise summation with eight
+    running sums, started from 0.0. Matched ndarray.sum() on 20,000 random arrays.
+
+    numpy halves a block longer than 128 values recursively (at a multiple of 8) and adds the two
+    halves. The halving runs here on an explicit stack, because numba cannot cache a recursive
+    function."""
+    starts = np.empty(128, np.int64)
+    lengths = np.empty(128, np.int64)
+    split = np.zeros(128, np.bool_)
+    partial = np.empty(128)
+    top = 0
+    starts[0] = 0
+    lengths[0] = a.shape[0]
+    n_partial = 0
+    while top >= 0:
+        start = starts[top]
+        n = lengths[top]
+        if n <= 128:
+            partial[n_partial] = _block_sum(a, start, n)
+            n_partial += 1
+            top -= 1
+        elif split[top]:  # both halves are summed: add them
+            n_partial -= 1
+            partial[n_partial - 1] = partial[n_partial - 1] + partial[n_partial]
+            split[top] = False
+            top -= 1
+        else:
+            split[top] = True
+            n2 = n // 2
+            n2 -= n2 % 8
+            starts[top + 1] = start + n2
+            lengths[top + 1] = n - n2
+            starts[top + 2] = start
+            lengths[top + 2] = n2
+            split[top + 1] = False
+            split[top + 2] = False
+            top += 2
+    return 0.0 + partial[0]
