@@ -8,6 +8,7 @@
     ditrl assets  stage | export | check       paper figures, tables and macros from results/
     ditrl golden  record | compare [--ports]   reference seasons of the crop model, compiled ports
     ditrl speed   [--with-golden]              seasons per second, fork against compiled step
+    ditrl batch   check | run <selection>      DRL training in batches of agents (ditrl.batch)
 
 A selection is any mix of stages ("stage1") and experiment names from config/plan.yaml.
 `--runs` sets the folder of the raw job results (default runs/); the runs of several machines
@@ -101,6 +102,17 @@ def cmd_speed(args) -> None:
     raise SystemExit(0 if same and golden_ok else 1)
 
 
+def cmd_batch(args) -> None:
+    plan = Plan.load(args.plan)
+    if args.action == "check":
+        from ditrl.batch.check import check
+        raise SystemExit(0 if check(plan) else 1)
+    if not args.selection:
+        raise SystemExit("batch run needs a selection (stages and/or experiment names)")
+    from ditrl.batch.run import run
+    run(plan, Store(args.runs), args.selection, args.max_agents, args.envs_per_agent)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ditrl", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -140,6 +152,12 @@ def main() -> None:
     speed.add_argument("--with-golden", action="store_true",
                        help="first record the reference seasons here and compare ports and step")
     speed.set_defaults(func=cmd_speed)
+    batch = commands.add_parser("batch", help="DRL training in batches of agents (ditrl.batch)")
+    batch.add_argument("action", choices=["check", "run"])
+    batch.add_argument("selection", nargs="*", help="run: stages and/or experiment names")
+    batch.add_argument("--max-agents", type=int, default=256, help="agents per group at most")
+    batch.add_argument("--envs-per-agent", type=int, default=16)
+    batch.set_defaults(func=cmd_batch)
 
     args = parser.parse_args()
     args.func(args)
