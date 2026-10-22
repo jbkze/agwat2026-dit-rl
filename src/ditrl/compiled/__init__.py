@@ -12,12 +12,15 @@ import contextlib
 
 import ditrl.sites  # noqa: F401  (sets the fork's DEVELOPMENT mode before aquacrop is imported)
 from aquacrop.timestep import run_single_timestep as daily_step
-from ditrl.compiled import soil_evaporation, transpiration
+from ditrl.compiled import (HIref_current_day, biomass_accumulation, soil_evaporation,
+                             transpiration)
 
 # name in the fork's daily step -> replacement with the fork's arguments
 PORTS = {
     "soil_evaporation": soil_evaporation.call_from_fork,
     "transpiration": transpiration.call_from_fork,
+    "HIref_current_day": HIref_current_day.call_from_fork,
+    "biomass_accumulation": biomass_accumulation.call_from_fork,
 }
 
 
