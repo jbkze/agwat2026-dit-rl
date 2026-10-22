@@ -82,8 +82,13 @@ def cmd_golden(args) -> None:
     if args.action == "record":
         golden.record(plan)
         return
-    from ditrl.compiled import PORTS
-    raise SystemExit(0 if golden.compare(plan, args.ports or sorted(PORTS)) else 1)
+    compiled_season = args.season == "compiled"
+    if compiled_season:
+        ports = []
+    else:
+        from ditrl.compiled import PORTS
+        ports = args.ports or sorted(PORTS)
+    raise SystemExit(0 if golden.compare(plan, ports, compiled_season) else 1)
 
 
 def main() -> None:
@@ -118,6 +123,8 @@ def main() -> None:
     golden.add_argument("action", choices=["record", "compare"])
     golden.add_argument("--ports", nargs="+", metavar="FUNCTION",
                         help="compare: compiled ports to switch on (default: all)")
+    golden.add_argument("--season", choices=["fork", "compiled"], default="fork",
+                        help="compare: the fork's daily step with ports, or the compiled step")
     golden.set_defaults(func=cmd_golden)
 
     args = parser.parse_args()

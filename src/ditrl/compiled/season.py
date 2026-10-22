@@ -1,0 +1,510 @@
+"""AquaCrop's daily step, compiled, over a batch of seasons.
+
+The fork's daily step (`aquacrop.timestep.run_single_timestep`) is Python code around the solver functions. Here the same step is one compiled function: the model state of each season is one entry of a structured array, the crop parameters of each season another one, and `SeasonBatch.advance` runs days for all seasons of the batch in parallel. Each season starts from a started model (`ditrl.sites.SeasonStarts`), so the model setup and the first day stay with the fork.
+
+Only the setup of this study is supported: one season that starts at planting, irrigation method 5 (the caller sets the depth of each day), no water table. `SeasonBatch` refuses any other model. Without a water table, capillary rise and groundwater inflow are zero and the field capacities are not adjusted, and with method 5 there is no pre-irrigation, so those four functions are left out.
+
+`ditrl golden compare --season compiled` checks the step against the reference seasons.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+from numba import njit, prange
+
+import ditrl.sites  # noqa: F401  (sets the fork's DEVELOPMENT mode before aquacrop is imported)
+from aquacrop.entities.crop import CropStructNT
+from aquacrop.entities.soilProfile import SoilProfileNT
+from aquacrop.solution.root_zone_water import root_zone_water
+from ditrl.compiled.biomass_accumulation import biomass_accumulation
+from ditrl.compiled.canopy_cover import canopy_cover
+from ditrl.compiled.drainage import drainage
+from ditrl.compiled.germination import germination
+from ditrl.compiled.growing_degree_day import growing_degree_day
+from ditrl.compiled.growth_stage import growth_stage
+from ditrl.compiled.harvest_index import harvest_index
+from ditrl.compiled.HIref_current_day import HIref_current_day
+from ditrl.compiled.infiltration import infiltration
+from ditrl.compiled.irrigation import irrigation
+from ditrl.compiled.rainfall_partition import rainfall_partition
+from ditrl.compiled.root_development import root_development
+from ditrl.compiled.soil_evaporation import soil_evaporation
+from ditrl.compiled.transpiration import transpiration
+
+DEPTH_SET_BY_CALLER = 5  # the only irrigation method supported here
+NO_WATER_TABLE = 0
+
+# State fields that hold flags, and fields that the solver functions need as integers. Every other
+# number of the state is a float, also where the fork starts it as the integer 0.
+BOOL_FIELDS = ("crop_dead", "crop_mature", "germination", "growing_season", "harvest_flag",
+               "pre_adj", "premat_senes", "protected_seed", "stage2", "yield_form")
+INT_FIELDS = ("dap", "delayed_cds", "day_submerged", "age_days", "age_days_ns", "aer_days",
+              "growth_stage", "time_step_counter")
+EXTRA_FIELDS = ("dzsum",)  # cumulative depths of the profile, capped on the first rainy day
+
+OUTPUT_TABLES = ("water_storage", "water_flux", "crop_growth", "water_stress")
+FINAL_COLUMNS = ("dry_yield", "fresh_yield", "yield_potential", "irrigation", "harvest_step")
+
+
+# --- profile tuple with the season's own cumulative depths --------------------------------------
+@njit(cache=True)
+def with_dzsum(p, dzsum):
+    """The soil profile `p` with its cumulative depths replaced by `dzsum`."""
+    return SoilProfileNT(p.Comp, p.dz, p.Layer, dzsum, p.th_fc, p.th_s, p.th_wp, p.Ksat,
+                         p.Penetrability, p.th_dry, p.tau, p.zBot, p.z_top, p.zMid, p.th_fc_Adj,
+                         p.aCR, p.bCR)
+
+
+assert SoilProfileNT._fields == (
+    "Comp", "dz", "Layer", "dzsum", "th_fc", "th_s", "th_wp", "Ksat", "Penetrability", "th_dry",
+    "tau", "zBot", "z_top", "zMid", "th_fc_Adj", "aCR", "bCR"), "the fork's profile tuple changed"
+
+
+# --- one day of one season -----------------------------------------------------------------------
+@njit(cache=True, error_model="numpy")
+def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
+         prof0, soil, field_season, field_fallow, irr, co2_current, co2_ref, evap_time_steps,
+         ws_row, wf_row, cg_row, wst_row, final):
+    """One day of AquaCrop's daily step for the state `s` and crop `c`, in the order of the fork.
+    Writes the output rows of the day and, at harvest, the final values. Returns True when the
+    season is finished."""
+    temp_min = weather[0]
+    temp_max = weather[1]
+    precipitation = weather[2]
+    et0 = weather[3]
+    (z_top, n_comp, soil_cn, adj_cn, z_cn, z_germ, evap_z_min, evap_z_max, rew, kex, fwcc,
+     f_wrel_exp, f_evap) = soil
+    (irr_method, smt, app_eff, max_irr, irr_interval, schedule, max_irr_season, wet_surf,
+     net_irr_smt) = irr
+
+    growing_season = in_window and (not s.crop_mature) and (not s.crop_dead)
+    if growing_season:
+        sr_inhb, bunds, z_bund, cn_adj_pct, mulches, f_mulch, mulch_pct = field_season
+    else:
+        sr_inhb, bunds, z_bund, cn_adj_pct, mulches, f_mulch, mulch_pct = field_fallow
+
+    # time counters
+    if growing_season:
+        s.dap = s.dap + 1
+        gdd = growing_degree_day(c.GDDmethod, c.Tupp, c.Tbase, temp_max, temp_min)
+        s.gdd = gdd
+        s.gdd_cum = s.gdd_cum + gdd
+        s.growing_season = True
+    else:
+        s.growing_season = False
+        s.dap = 0
+        gdd = 0.3
+        s.gdd_cum = 0.0
+    s.time_step_counter = t
+    s.precipitation = precipitation
+    s.temp_max = temp_max
+    s.temp_min = temp_min
+    s.et0 = et0
+
+    th = s.th.copy()
+    th_fc_adj = s.th_fc_Adj.copy()
+    dzsum = s.dzsum.copy()
+    prof = with_dzsum(prof0, dzsum)
+
+    # 2. root development (1. groundwater table: none)
+    z_root = root_development(
+        c.Zmin, c.CalendarType, c.PctZmin, c.Emergence, c.MaxRooting, c.Zmax, c.fshape_r,
+        c.fshape_ex, c.p_up, c.fshape_w, prof.Layer, prof.dz, prof.dzsum, prof.Penetrability,
+        prof.th_fc, prof.th_wp, s.dap, s.z_root, s.delayed_cds, s.gdd_cum, s.delayed_gdds,
+        s.tr_ratio, th, s.canopy_cover, s.canopy_cover_ns, s.germination, s.z_gw, gdd,
+        growing_season, NO_WATER_TABLE)
+    s.z_root = z_root if growing_season else 0.0
+    pre_irr = 0.0  # 3. pre-irrigation: only with net irrigation (method 4)
+
+    # 4. drainage
+    th, deep_perc, flux_out = drainage(th, th_fc_adj, prof.th_fc, prof.th_s, prof.tau, prof.dz,
+                                       prof.dzsum, prof.Ksat)
+    # 5. surface runoff (may cap dzsum in place, as the fork does)
+    runoff, infl, day_submerged = rainfall_partition(
+        precipitation, th, s.day_submerged, sr_inhb, bunds, z_bund, cn_adj_pct, soil_cn, adj_cn,
+        z_cn, n_comp, dzsum, prof.th_wp, prof.th_fc)
+    s.day_submerged = day_submerged
+    # 6. irrigation
+    depletion, taw, irr_cum, irr_today = irrigation(
+        irr_method, smt, app_eff, max_irr, irr_interval, schedule, depth, max_irr_season,
+        s.growth_stage, s.irr_cum, s.e_pot, s.t_pot, s.z_root, th, s.dap, s.time_step_counter,
+        c.Zmin, c.Aer, prof, z_top, growing_season, precipitation, runoff)
+    s.depletion = depletion
+    s.taw = taw
+    s.irr_cum = irr_cum
+    # 7. infiltration
+    th, surface_storage, deep_perc, runoff, infl, flux_out = infiltration(
+        prof.Ksat, prof.tau, prof.th_s, prof.th_fc, prof.dz, s.surface_storage, th_fc_adj, th,
+        infl, irr_today, app_eff, bunds, z_bund, flux_out, deep_perc, runoff, growing_season)
+    s.surface_storage = surface_storage
+    cap_rise = 0.0  # 8. capillary rise: no water table
+    # 9. germination
+    germinated, protected_seed, delayed_cds, delayed_gdds = germination(
+        s.germination, s.protected_seed, s.delayed_cds, s.delayed_gdds, th, z_germ, prof.dz,
+        prof.dzsum, prof.th_fc, prof.th_wp, c.GermThr, c.PlantMethod, gdd, growing_season)
+    s.germination = germinated
+    s.protected_seed = protected_seed
+    s.delayed_cds = int(delayed_cds)
+    s.delayed_gdds = delayed_gdds
+    # 10. growth stage
+    s.growth_stage = growth_stage(s.growth_stage, c.CalendarType, s.dap, s.delayed_cds,
+                                  s.gdd_cum, s.delayed_gdds, c.Canopy10Pct, c.MaxCanopy,
+                                  c.Senescence, growing_season)
+    # 11. canopy cover
+    cc = canopy_cover(
+        c.CalendarType, c.Emergence, c.Maturity, c.CanopyDevEnd, c.Senescence, c.CC0, c.CCx,
+        c.CGC, c.CDC, c.p_up, c.p_lo, c.ETadj, c.beta, c.fshape_w, c.Zmin, c.Aer, prof, z_top,
+        s.canopy_cover_ns, s.canopy_cover, s.protected_seed, s.ccx_act, s.crop_dead,
+        s.t_early_sen, s.ccx_w, s.z_root, th, s.dap, s.delayed_cds, s.gdd_cum, s.delayed_gdds,
+        s.cc0_adj, s.ccx_act_ns, s.ccx_w_ns, s.ccx_early_sen, s.premat_senes,
+        s.exp, s.sto, s.sen, s.pol, s.sto_lin, gdd, et0, growing_season)
+    s.cc_prev = cc[0]
+    s.canopy_cover = cc[1]
+    s.canopy_cover_ns = cc[2]
+    s.ccx_act = cc[3]
+    s.ccx_act_ns = cc[4]
+    s.ccx_w = cc[5]
+    s.ccx_w_ns = cc[6]
+    s.cc0_adj = cc[7]
+    s.protected_seed = cc[8]
+    s.crop_dead = cc[9]
+    s.premat_senes = cc[10]
+    s.ccx_early_sen = cc[11]
+    s.t_early_sen = cc[12]
+    s.canopy_cover_adj = cc[13]
+    s.canopy_cover_adj_ns = cc[14]
+    s.exp = cc[15]
+    s.sto = cc[16]
+    s.sen = cc[17]
+    s.pol = cc[18]
+    s.sto_lin = cc[19]
+    # 12. soil evaporation
+    stage2_in = 1.0 if s.stage2 else 0.0
+    e_pot, th, stage2, w_stage_2, w_surf, surface_storage, evap_z, es_act, es_pot = \
+        soil_evaporation(
+            evap_time_steps, 0, s.time_step_counter, prof.dz, prof.dzsum, prof.th_s, prof.th_fc,
+            prof.th_wp, prof.th_dry, evap_z_min, evap_z_max, rew, kex, fwcc, f_wrel_exp, f_evap,
+            c.CalendarType, c.Senescence, irr_method, wet_surf, mulches, f_mulch, mulch_pct,
+            s.dap, s.w_surf, s.evap_z, stage2_in, th, s.delayed_cds, s.gdd_cum,
+            s.delayed_gdds, s.ccx_w, s.canopy_cover_adj, s.ccx_act, s.canopy_cover,
+            s.premat_senes, s.surface_storage, s.w_stage_2, s.e_pot, et0, infl, precipitation,
+            irr_today, growing_season)
+    s.e_pot = e_pot
+    s.stage2 = stage2 != 0.0
+    s.w_stage_2 = w_stage_2
+    s.w_surf = w_surf
+    s.surface_storage = surface_storage
+    s.evap_z = evap_z
+    # 13. transpiration (changes th and the aeration days per compartment in place)
+    aer_days_comp = s.aer_days_comp.copy()
+    tr = transpiration(
+        prof, n_comp, z_top, c.MaxCanopyCD, c.Kcb, c.fage, c.a_Tr, c.TrColdStress, c.GDD_up,
+        c.GDD_lo, c.LagAer, c.Zmin, c.Aer, c.p_up, c.p_lo, c.ETadj, c.beta, c.fshape_w, c.SxTop,
+        c.SxBot, irr_method, net_irr_smt, s.dap, s.delayed_cds, s.age_days_ns, s.ccx_w_ns,
+        s.canopy_cover_adj_ns, s.canopy_cover_ns, s.age_days, s.ccx_w, s.canopy_cover_adj,
+        s.canopy_cover, s.surface_storage, s.day_submerged, aer_days_comp, s.z_root, th,
+        s.t_early_sen, s.aer_days, s.r_cor, s.depletion, s.taw, s.irr_net_cum, s.cc_prev,
+        s.tr_ratio, et0, co2_current, co2_ref, growing_season, gdd)
+    tr_act = tr[0]
+    tr_pot_ns = tr[1]
+    tr_pot = tr[2]
+    irr_net = tr[3]
+    s.age_days_ns = tr[4]
+    s.age_days = tr[5]
+    s.day_submerged = tr[6]
+    s.surface_storage = tr[7]
+    s.aer_days = tr[8]
+    s.depletion = tr[9]
+    s.taw = tr[10]
+    s.irr_net_cum = tr[11]
+    s.canopy_cover = tr[12]
+    s.tr_ratio = tr[13]
+    s.t_pot = tr_pot
+    s.aer_days_comp[:] = aer_days_comp
+    gw_in = 0.0  # 14. groundwater inflow: no water table
+    # 15. reference harvest index
+    hi_ref, yield_form, pct_lag_phase = HIref_current_day(
+        s.hi_ref, s.HIfinal, s.dap, s.delayed_cds, s.yield_form, s.pct_lag_phase, s.canopy_cover,
+        s.ccx_w, c.HIstartCD, c.CropType, c.HIini, c.HI0, c.HIGC, c.tLinSwitch, c.dHILinear,
+        c.YldFormCD, growing_season)
+    s.hi_ref = hi_ref
+    s.yield_form = yield_form
+    s.pct_lag_phase = pct_lag_phase
+    # 16. biomass
+    biomass, biomass_ns = biomass_accumulation(
+        c.HIstartCD, c.CropType, c.Determinant, c.YldFormCD, c.WP, c.WPy, c.fCO2, s.dap,
+        s.delayed_cds, s.hi_ref, s.pct_lag_phase, s.biomass, s.biomass_ns, tr_act, tr_pot_ns, et0,
+        growing_season)
+    s.biomass = biomass
+    s.biomass_ns = biomass_ns
+    # 17. harvest index
+    hi = harvest_index(
+        prof, z_top, c.Zmin, c.Aer, c.p_up, c.p_lo, c.ETadj, c.beta, c.fshape_w, c.PolHeatStress,
+        c.Tmax_lo, c.Tmax_up, c.fshape_b, c.PolColdStress, c.Tmin_up, c.Tmin_lo, c.HIstartCD,
+        c.CropType, c.dHI_pre, c.FloweringCD, c.CCmin, c.exc, c.HI0, c.dHI0, c.CanopyDevEndCD,
+        c.a_HI, c.b_HI, c.YldFormCD, c.HIendCD, s.z_root, th, s.t_early_sen, s.hi_ref, s.dap,
+        s.delayed_cds, s.yield_form, s.biomass, s.biomass_ns, s.canopy_cover, s.harvest_index,
+        s.harvest_index_adj, s.pre_adj, s.f_pre, s.f_pol, s.s_cor1, s.s_cor2, s.fpost_upp,
+        s.fpost_dwn, s.f_post, et0, temp_max, temp_min, growing_season)
+    s.pre_adj = hi[0]
+    s.f_pre = hi[1]
+    s.f_pol = hi[2]
+    s.s_cor1 = hi[3]
+    s.s_cor2 = hi[4]
+    s.fpost_upp = hi[5]
+    s.fpost_dwn = hi[6]
+    s.f_post = hi[7]
+    s.harvest_index = hi[8]
+    s.harvest_index_adj = hi[9]
+    # 18. yield potential, 19. crop yield and maturity
+    s.YieldPot = (s.biomass_ns / 100) * s.harvest_index
+    if growing_season:
+        s.DryYield = (s.biomass / 100) * s.harvest_index_adj
+        s.FreshYield = s.DryYield / (c.YldWC / 100)
+        if ((c.CalendarType == 1) and (s.dap >= c.Maturity)) or (
+                (c.CalendarType == 2) and (s.gdd_cum >= c.Maturity)):
+            s.crop_mature = True
+    else:
+        s.DryYield = 0.0
+        s.FreshYield = 0.0
+    # 20. root zone water
+    rz = root_zone_water(prof, float(s.z_root), th, z_top, float(c.Zmin), c.Aer)
+    # 21. net irrigation plus pre-irrigation
+    irr_net = irr_net + pre_irr
+    s.irr_net_cum = s.irr_net_cum + pre_irr
+
+    if growing_season:
+        irr_day = irr_today
+        irr_total = s.irr_cum
+    else:
+        irr_day = 0.0
+        irr_total = 0.0
+        s.depletion = rz[2]
+        s.taw = rz[4]
+
+    s.th[:] = th
+    s.dzsum[:] = dzsum
+
+    # outputs of the day
+    ws_row[0] = t
+    ws_row[1] = growing_season
+    ws_row[2] = s.dap
+    ws_row[3:] = th
+    wf_row[0] = t
+    wf_row[1] = 0
+    wf_row[2] = s.dap
+    wf_row[3] = rz[0]
+    wf_row[4] = s.z_gw
+    wf_row[5] = s.surface_storage
+    wf_row[6] = irr_day
+    wf_row[7] = infl
+    wf_row[8] = runoff
+    wf_row[9] = deep_perc
+    wf_row[10] = cap_rise
+    wf_row[11] = gw_in
+    wf_row[12] = es_act
+    wf_row[13] = es_pot
+    wf_row[14] = tr_act
+    wf_row[15] = tr_pot
+    cg_row[0] = t
+    cg_row[1] = 0
+    cg_row[2] = s.dap
+    cg_row[3] = s.growth_stage
+    cg_row[4] = gdd
+    cg_row[5] = s.gdd_cum
+    cg_row[6] = s.z_root
+    cg_row[7] = s.canopy_cover
+    cg_row[8] = s.canopy_cover_ns
+    cg_row[9] = s.biomass
+    cg_row[10] = s.biomass_ns
+    cg_row[11] = s.harvest_index
+    cg_row[12] = s.harvest_index_adj
+    cg_row[13] = s.DryYield
+    cg_row[14] = s.FreshYield
+    cg_row[15] = s.YieldPot
+    cg_row[16] = s.crop_dead
+    wst_row[0] = t
+    wst_row[1] = 0
+    wst_row[2] = s.dap
+    wst_row[3] = s.exp
+    wst_row[4] = s.sto
+    wst_row[5] = s.sen
+    wst_row[6] = s.pol
+    wst_row[7] = s.sto_lin
+
+    # harvest: final values once, then the season is finished
+    if (s.crop_mature or s.crop_dead or harvest_today) and not s.harvest_flag:
+        final[0] = s.DryYield
+        final[1] = s.FreshYield
+        final[2] = s.YieldPot
+        final[3] = irr_total
+        final[4] = t
+        s.harvest_flag = True
+    return last_day or s.harvest_flag
+
+
+@njit(parallel=True, cache=True)
+def _advance(state, crop, weather, in_window, harvest_today, last_day, t_now, finished, depths,
+             n_days, prof0, soil, field_season, field_fallow, irr, co2, evap_time_steps,
+             water_storage, water_flux, crop_growth, water_stress, final):
+    """Up to `n_days` days for every unfinished season: the season's depth on the first day, then
+    no irrigation, as one decision interval of the environment."""
+    for b in prange(state.shape[0]):
+        for k in range(n_days):
+            if finished[b]:
+                break
+            t = t_now[b]
+            depth = 0.0
+            if k == 0:
+                depth = depths[b]
+            done = _day(state[b], crop[b], t, weather[b, t], in_window[b, t], harvest_today[b, t],
+                        last_day[b, t], depth, prof0, soil, field_season, field_fallow, irr,
+                        co2[b, 0], co2[b, 1], evap_time_steps, water_storage[b, t],
+                        water_flux[b, t], crop_growth[b, t], water_stress[b, t], final[b])
+            finished[b] = done
+            if not done:
+                t_now[b] = t + 1
+
+
+# --- batch setup -------------------------------------------------------------------------------
+def _state_dtype(cond) -> np.dtype:
+    fields = []
+    for key, value in vars(cond).items():
+        if value is None:
+            continue
+        if isinstance(value, np.ndarray):
+            fields.append((key, np.float64, value.shape))
+        elif key in BOOL_FIELDS:
+            fields.append((key, np.bool_))
+        elif key in INT_FIELDS:
+            fields.append((key, np.int64))
+        else:
+            fields.append((key, np.float64))
+    return fields
+
+
+def _crop_tuple(model) -> CropStructNT:
+    """The crop parameters as the fork's daily step builds them."""
+    crop = model._param_struct.Seasonal_Crop_List[model._clock_struct.season_counter]
+    args = {k: v for k, v in crop.__dict__.items() if not k.startswith("__") and not callable(k)}
+    return CropStructNT(**args)
+
+
+def _crop_dtype(crop: CropStructNT) -> list:
+    fields = []
+    for key in CropStructNT._fields:
+        value = getattr(crop, key)
+        if value is None or isinstance(value, str):
+            continue
+        arr = np.asarray(value)
+        if arr.dtype.kind == "b":
+            fields.append((key, np.bool_, arr.shape))
+        elif arr.dtype.kind in "iu":
+            fields.append((key, np.int64, arr.shape))
+        elif arr.dtype.kind == "f":
+            fields.append((key, np.float64, arr.shape))
+    return [(name, dtype) if shape == () else (name, dtype, shape) for name, dtype, shape in fields]
+
+
+def _exact_copy(record, key, value) -> None:
+    """Store `value` in the record field and refuse a value the field type would change."""
+    record[key] = value
+    if not np.array_equal(np.asarray(record[key], np.float64), np.asarray(value, np.float64)):
+        raise ValueError(f"field {key}: {value!r} does not fit its type {record[key].dtype}")
+
+
+class SeasonBatch:
+    """Seasons that run together through the compiled daily step. All models must come from the
+    same site (same soil and management) and must be started (`SeasonStarts`)."""
+
+    def __init__(self, models: list):
+        first = models[0]
+        p = first._param_struct
+        self._check(models)
+        n = len(models)
+
+        self.state = np.zeros(n, _state_dtype(first._init_cond)
+                              + [("dzsum", np.float64, p.Soil.Profile.dzsum.shape)])
+        crops = [_crop_tuple(m) for m in models]
+        self.crop = np.zeros(n, _crop_dtype(crops[0]))
+        steps = len(first._clock_struct.time_span) - 1
+        self.weather = np.zeros((n, steps, 4))
+        self.in_window = np.zeros((n, steps), np.bool_)
+        self.harvest_today = np.zeros((n, steps), np.bool_)
+        self.last_day = np.zeros((n, steps), np.bool_)
+        self.t_now = np.zeros(n, np.int64)
+        self.finished = np.zeros(n, np.bool_)
+        self.co2 = np.zeros((n, 2))
+        self.outputs = {name: np.array([np.asarray(getattr(m._outputs, name), float)[:steps]
+                                        for m in models]) for name in OUTPUT_TABLES}
+        self.final = np.full((n, len(FINAL_COLUMNS)), np.nan)
+
+        for b, (m, crop) in enumerate(zip(models, crops)):
+            for key, value in vars(m._init_cond).items():
+                if value is not None:
+                    _exact_copy(self.state[b], key, value)
+            self.state[b]["dzsum"] = m._param_struct.Soil.Profile.dzsum
+            for key in self.crop.dtype.names:
+                _exact_copy(self.crop[b], key, getattr(crop, key))
+            clock = m._clock_struct
+            span = clock.time_span
+            planting, harvest = clock.planting_dates[0], clock.harvest_dates[0]
+            self.weather[b] = np.array(m._weather[:steps, :4], dtype=np.float64)
+            self.in_window[b] = (planting <= span[:-1]) & (span[:-1] <= harvest)
+            self.harvest_today[b] = span[1:] == harvest
+            self.last_day[b] = span[1:] >= clock.simulation_end_date
+            self.t_now[b] = clock.time_step_counter
+            self.finished[b] = clock.model_is_finished
+            self.co2[b] = (m._param_struct.CO2.current_concentration,
+                           m._param_struct.CO2.ref_concentration)
+
+        soil, im = p.Soil, p.IrrMngt
+        self.prof = soil.Profile
+        self.soil = (float(soil.z_top), int(soil.nComp), float(soil.cn), float(soil.adj_cn),
+                     float(soil.z_cn), float(soil.z_germ), float(soil.evap_z_min),
+                     float(soil.evap_z_max), float(soil.rew), float(soil.kex), float(soil.fwcc),
+                     float(soil.f_wrel_exp), float(soil.f_evap))
+        self.field_season = self._field(p.FieldMngt)
+        self.field_fallow = self._field(p.FallowFieldMngt)
+        self.irr = (int(im.irrigation_method), np.asarray(im.SMT, float), float(im.AppEff),
+                    float(im.MaxIrr), int(im.IrrInterval), np.asarray(im.Schedule, float),
+                    float(im.MaxIrrSeason), float(im.WetSurf), float(im.NetIrrSMT))
+        self.evap_time_steps = int(first._clock_struct.evap_time_steps)
+
+    @staticmethod
+    def _field(fm) -> tuple:
+        return (bool(fm.sr_inhb), bool(fm.bunds), float(fm.z_bund),
+                float(fm.curve_number_adj_pct), bool(fm.mulches), float(fm.f_mulch),
+                float(fm.mulch_pct))
+
+    @staticmethod
+    def _check(models: list) -> None:
+        first = models[0]
+        for m in models:
+            p, clock = m._param_struct, m._clock_struct
+            if p.water_table != NO_WATER_TABLE:
+                raise ValueError("a water table is not supported")
+            if p.IrrMngt.irrigation_method != DEPTH_SET_BY_CALLER:
+                raise ValueError("only irrigation method 5 (depth set by the caller) is supported")
+            if clock.n_seasons != 1 or clock.sim_off_season or clock.season_counter != 0:
+                raise ValueError("only one season that starts at planting is supported")
+            prof, ref = p.Soil.Profile, first._param_struct.Soil.Profile
+            for name in SoilProfileNT._fields:
+                if name != "dzsum" and not np.array_equal(getattr(prof, name), getattr(ref, name)):
+                    raise ValueError(f"all seasons of a batch need the same soil ({name} differs)")
+            if len(clock.time_span) != len(first._clock_struct.time_span):
+                raise ValueError("all seasons of a batch need simulation periods of equal length")
+
+    def advance(self, depths, days: int = 1) -> None:
+        """Run `days` days of every unfinished season, with depth[b] mm on the first day."""
+        o = self.outputs
+        _advance(self.state, self.crop, self.weather, self.in_window, self.harvest_today,
+                 self.last_day, self.t_now, self.finished, np.asarray(depths, np.float64),
+                 int(days), self.prof, self.soil, self.field_season, self.field_fallow, self.irr,
+                 self.co2, self.evap_time_steps, o["water_storage"], o["water_flux"],
+                 o["crop_growth"], o["water_stress"], self.final)
+
+    def state_of(self, b: int) -> dict[str, np.ndarray]:
+        """Every number of the state of season b, as the fork's state fields."""
+        names = [n for n in self.state.dtype.names if n not in EXTRA_FIELDS]
+        return {n: np.array(self.state[b][n], np.float64) for n in names}  # copies, not views

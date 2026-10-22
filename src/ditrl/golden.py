@@ -102,9 +102,28 @@ def run_season(case: Case, pattern: dict, starts: SeasonStarts) -> dict[str, np.
     return season
 
 
-def run_cases(plan: Plan, ports: list[str] | None = None) -> tuple[list[Case], list[dict], float]:
-    """All reference seasons, with the fork's functions or with the compiled ports `ports`.
-    Returns the cases, their seasons and the seconds per season."""
+def run_season_compiled(case: Case, pattern: dict, starts: SeasonStarts) -> dict[str, np.ndarray]:
+    """The same season through the compiled daily step (`ditrl.compiled.season`), one day at a
+    time, with the same records as `run_season`."""
+    from ditrl.compiled.season import SeasonBatch
+    batch = SeasonBatch([starts(case.year)])
+    states = [batch.state_of(0)]
+    depths = daily_depths(pattern, case.year)
+    while not batch.finished[0]:
+        batch.advance([next(depths)], days=1)
+        states.append(batch.state_of(0))
+    days = len(states)
+    season = {f"state/{key}": np.stack([s[key] for s in states]) for key in states[0]}
+    for table in OUTPUT_TABLES:
+        season[f"output/{table}"] = batch.outputs[table][0, :days]
+    season["final"] = batch.final[0].copy()
+    return season
+
+
+def run_cases(plan: Plan, ports: list[str] | None = None,
+              compiled_season: bool = False) -> tuple[list[Case], list[dict], float]:
+    """All reference seasons, with the fork's functions, with the compiled ports `ports`, or
+    through the compiled daily step. Returns the cases, their seasons and the seconds per season."""
     patterns = plan.raw["golden"]["patterns"]
     chosen = cases(plan)
     if ports:
@@ -112,13 +131,14 @@ def run_cases(plan: Plan, ports: list[str] | None = None) -> tuple[list[Case], l
         context = use_compiled(ports)
     else:
         context = contextlib.nullcontext()
+    simulate = run_season_compiled if compiled_season else run_season
     with context:
         starts: dict[str, SeasonStarts] = {}  # new templates: the start day also runs with the ports
 
         def run(case: Case) -> dict[str, np.ndarray]:
             if case.site.name not in starts:
                 starts[case.site.name] = SeasonStarts(case.site)
-            return run_season(case, patterns[case.pattern], starts[case.site.name])
+            return simulate(case, patterns[case.pattern], starts[case.site.name])
 
         run(chosen[0])  # warm-up: compiles the ports and builds the first template
         t0 = time.perf_counter()
@@ -187,16 +207,18 @@ def load_reference(plan: Plan) -> tuple[dict[str, np.ndarray], Path]:
     return reference, path
 
 
-def compare(plan: Plan, ports: list[str]) -> bool:
-    """True if every season with the ports equals the reference in every number."""
+def compare(plan: Plan, ports: list[str], compiled_season: bool = False) -> bool:
+    """True if every season with the ports, or through the compiled daily step, equals the
+    reference in every number."""
     reference, _ = load_reference(plan)
-    chosen, seasons, seconds = run_cases(plan, ports)
+    chosen, seasons, seconds = run_cases(plan, ports, compiled_season)
     labels = list(reference["cases"])
+    recorded = [k for k in reference if k == "final" or k.startswith(("state/", "output/"))]
     mismatched, shown = 0, 0
     for case, season in zip(chosen, seasons):
         i = labels.index(_label(case))
         days = int(reference["days"][i])
-        diffs = []
+        diffs = [(key, "missing") for key in recorded if key not in season]
         for key, values in season.items():
             ref = reference[key][i] if key == "final" else reference[key][i, :days]
             if ref.shape != values.shape:
@@ -211,6 +233,7 @@ def compare(plan: Plan, ports: list[str]) -> bool:
                 shown += 1
                 print(f"{_label(case)}: {len(diffs)} fields differ, first: {diffs[0][0]} {diffs[0][1]}")
     total = len(chosen)
-    print(f"ports {', '.join(ports)}: {total - mismatched} of {total} seasons identical, "
+    what = "compiled daily step" if compiled_season else f"ports {', '.join(ports)}"
+    print(f"{what}: {total - mismatched} of {total} seasons identical, "
           f"{seconds * 1000:.1f} ms per season")
     return mismatched == 0
