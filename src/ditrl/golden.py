@@ -77,8 +77,9 @@ def daily_depths(pattern: dict, year: int):
 
 
 def _state(model) -> dict[str, np.ndarray]:
-    """Every number of the model state, as float64 arrays."""
-    return {key: np.asarray(value, dtype=np.float64)
+    """Every number of the model state, as float64 arrays. Copies, because the fork changes some
+    state arrays in place (for example the aeration days per compartment)."""
+    return {key: np.array(value, dtype=np.float64)
             for key, value in vars(model._init_cond).items() if value is not None}
 
 
