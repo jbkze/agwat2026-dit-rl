@@ -6,6 +6,7 @@
     ditrl export  stage1                       result tables of the finished jobs -> results/
     ditrl report                               figures, tables and README block from results/
     ditrl assets  stage | export | check       paper figures, tables and macros from results/
+    ditrl golden  record | compare [--ports]   reference seasons of the crop model, compiled ports
 
 A selection is any mix of stages ("stage1") and experiment names from config/plan.yaml.
 `--runs` sets the folder of the raw job results (default runs/); the runs of several machines
@@ -75,6 +76,16 @@ def cmd_assets(args) -> None:
     getattr(assets, args.action)(Plan.load(args.plan), args.results)
 
 
+def cmd_golden(args) -> None:
+    from ditrl import golden
+    plan = Plan.load(args.plan)
+    if args.action == "record":
+        golden.record(plan)
+        return
+    from ditrl.compiled import PORTS
+    raise SystemExit(0 if golden.compare(plan, args.ports or sorted(PORTS)) else 1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ditrl", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -103,6 +114,11 @@ def main() -> None:
     assets = commands.add_parser("assets", help="paper figures, tables and macros")
     assets.add_argument("action", choices=["stage", "export", "check"])
     assets.set_defaults(func=cmd_assets)
+    golden = commands.add_parser("golden", help="reference seasons of the crop model")
+    golden.add_argument("action", choices=["record", "compare"])
+    golden.add_argument("--ports", nargs="+", metavar="FUNCTION",
+                        help="compare: compiled ports to switch on (default: all)")
+    golden.set_defaults(func=cmd_golden)
 
     args = parser.parse_args()
     args.func(args)

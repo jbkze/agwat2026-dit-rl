@@ -176,6 +176,30 @@ oracle:
     first_day: 5
     end_margin_days: 20
 
+# --- Reference seasons of the crop model -----------------------------------------------------------
+# Compiled ports of AquaCrop functions (src/ditrl/compiled/) must reproduce the pinned fork exactly.
+#   ditrl golden record              daily model state and outputs of these seasons, fork only
+#   ditrl golden compare [--ports]   the same seasons with compiled ports, compared day by day
+# A season starts like a DRL season (sites.py). On every `every`-th day from the first decision on,
+# the pattern applies its depth, or a depth drawn from `depths` when it lists several; with a
+# budget, irrigation stops once the budget is used up. The full file is rebuilt from the pinned
+# fork, so only its digest (one checksum per season) is in git.
+golden:
+  file: data/golden/seasons.npz
+  digest: data/golden/digest.csv
+  sites:                       # site of the plan, optionally changed (from: site, key: value)
+    tunis: {}
+    tunis_rain: {from: tunis, rain: true}   # Tunis with its real rain, for the rain branches
+    nebraska: {year_step: 5}                # every 5th year of the series
+  patterns:
+    none:                {every: 1, depths: [0]}
+    small_every_5_days:  {every: 5, depths: [10]}
+    daily:               {every: 1, depths: [3]}
+    large_every_3_days:  {every: 3, depths: [60]}
+    random_every_5_days: {every: 5, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34], seed: 0}
+    random_daily:        {every: 1, depths: [0, 0, 0, 2, 5, 10, 25], seed: 1}
+    budget_used_up:      {every: 5, depths: [34], budget: 200}
+
 # --- Experiments -----------------------------------------------------------------------------------
 # kind: methods (DRL trainings and rules), oracle, or evaluate (trained models again, with noise).
 # seeds: inclusive range [first, last], or one range per site. budgets: list, or all (site budgets).
