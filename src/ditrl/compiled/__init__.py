@@ -6,6 +6,9 @@ Each port computes what the fork's Python function computes, compiled with numba
 from __future__ import annotations
 
 import contextlib
+import math
+
+import numpy as np
 
 import ditrl.sites  # noqa: F401  (sets the fork's DEVELOPMENT mode before aquacrop is imported)
 from aquacrop.timestep import run_single_timestep as daily_step
@@ -14,6 +17,23 @@ from ditrl.compiled import (HIref_current_day, biomass_accumulation, canopy_cove
                             growing_degree_day, growth_stage, harvest_index, infiltration,
                             irrigation, pre_irrigation, rainfall_partition, root_development,
                             soil_evaporation, transpiration)
+
+def _check_numpy_math() -> None:
+    """The ports compute exp, log, log10 and power with the C library, as CPython's math module
+    does. The fork calls numpy for them, so numpy must give the same numbers, or ports and fork
+    differ in the last bit (numpy's AVX-512 routines on Linux do; see ditrl/__init__.py)."""
+    xs = np.linspace(-3.0, 3.0, 1001).tolist()
+    ys = np.linspace(0.01, 50.0, 1001).tolist()
+    for x, y in zip(xs, ys):
+        if (float(np.exp(x)) != math.exp(x) or float(np.log(y)) != math.log(y)
+                or float(np.log10(y)) != math.log10(y) or float(np.power(y, 0.1)) != y ** 0.1):
+            raise RuntimeError(
+                "numpy computes exp, log or power differently from the C library, so the compiled "
+                "crop model would not match the fork. Import ditrl before numpy, or set "
+                f"NPY_DISABLE_CPU_FEATURES={ditrl.NUMPY_AVX512!r} in the environment.")
+
+
+_check_numpy_math()
 
 # name in the fork's daily step -> replacement with the fork's arguments, in the order of the step
 PORTS = {
