@@ -7,6 +7,7 @@
     ditrl report                               figures, tables and README block from results/
     ditrl assets  stage | export | check       paper figures, tables and macros from results/
     ditrl golden  record | compare [--ports]   reference seasons of the crop model, compiled ports
+    ditrl speed   [--with-golden]              seasons per second, fork against compiled step
 
 A selection is any mix of stages ("stage1") and experiment names from config/plan.yaml.
 `--runs` sets the folder of the raw job results (default runs/); the runs of several machines
@@ -91,6 +92,15 @@ def cmd_golden(args) -> None:
     raise SystemExit(0 if golden.compare(plan, ports, compiled_season) else 1)
 
 
+def cmd_speed(args) -> None:
+    from ditrl import speed
+    report = speed.run(Plan.load(args.plan), args.runs / "speed", args.with_golden)
+    checks = report.get("golden", {})
+    golden_ok = checks.get("ports_identical", True) and checks.get("compiled_step_identical", True)
+    same = all(r["same_as_fork"] is not False for r in report["compiled"])
+    raise SystemExit(0 if same and golden_ok else 1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ditrl", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -126,6 +136,10 @@ def main() -> None:
     golden.add_argument("--season", choices=["fork", "compiled"], default="fork",
                         help="compare: the fork's daily step with ports, or the compiled step")
     golden.set_defaults(func=cmd_golden)
+    speed = commands.add_parser("speed", help="seasons per second, fork against compiled step")
+    speed.add_argument("--with-golden", action="store_true",
+                       help="first record the reference seasons here and compare ports and step")
+    speed.set_defaults(func=cmd_speed)
 
     args = parser.parse_args()
     args.func(args)

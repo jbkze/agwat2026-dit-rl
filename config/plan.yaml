@@ -200,6 +200,20 @@ golden:
     random_daily:        {every: 1, depths: [0, 0, 0, 2, 5, 10, 25], seed: 1}
     budget_used_up:      {every: 5, depths: [34], budget: 200}
 
+# --- Speed of the crop model -----------------------------------------------------------------------
+#   ditrl [--runs DIR] speed [--with-golden]   seasons per second, the fork against the compiled
+#                                              daily step; writes DIR/speed/speed.json
+# Every season gets a random depth from `depths` every `interval` days, as in the DRL environment.
+# The fork and the compiled step get the same decisions, and their final yields must be identical.
+speed:
+  site: nebraska
+  fork_seasons: 30          # seasons through the fork, one at a time
+  batch_sizes: [1, 64, 1024, 4096, 16384]
+  threads: [1, 2, 4, 8, 16]
+  interval: 5
+  depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]
+  seed: 0
+
 # --- Experiments -----------------------------------------------------------------------------------
 # kind: methods (DRL trainings and rules), oracle, or evaluate (trained models again, with noise).
 # seeds: inclusive range [first, last], or one range per site. budgets: list, or all (site budgets).
