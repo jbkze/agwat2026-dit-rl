@@ -128,17 +128,31 @@ def _solve_in_worker(plan_raw: dict, case: dict, seed: int) -> dict:
     return solve(Plan(plan_raw), case, seed)
 
 
-def run(plan: Plan, out_dir: Path, workers: int, limit: int | None = None) -> int:
-    """Solve every case not yet in out_dir/cases.jsonl; returns the number of open cases left."""
+def shard_of(all_cases: list[dict], index: int, count: int) -> list[dict]:
+    """Part `index` of `count` (1-based) as one contiguous block, so that the first parts hold the
+    budgets that come first (the shares of the demand)."""
+    if not 1 <= index <= count:
+        raise ValueError(f"shard {index}/{count} does not exist")
+    bounds = np.linspace(0, len(all_cases), count + 1).round().astype(int)
+    return all_cases[bounds[index - 1]:bounds[index]]
+
+
+def run(plan: Plan, out_dir: Path, workers: int, limit: int | None = None,
+        shard: tuple[int, int] | None = None) -> int:
+    """Solve every case (of the shard) not yet in out_dir/cases.jsonl; returns the number of
+    open cases left."""
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "cases.jsonl"
     done = set()
     if path.exists():
         done = {json.loads(line)["id"] for line in path.read_text().splitlines() if line.strip()}
-    todo = [(i, c) for i, c in enumerate(cases(plan)) if case_id(c) not in done]
+    numbered = list(enumerate(cases(plan)))
+    if shard is not None:
+        numbered = shard_of(numbered, *shard)
+    todo = [(i, c) for i, c in numbered if case_id(c) not in done]
     if limit is not None:   # a smoke test: only the first open cases
         todo = todo[:limit]
-    total = len(cases(plan))
+    total = len(numbered)
     print(f"{total} cases, {len(done)} done, {len(todo)} to solve with {workers} workers")
     t0 = time.perf_counter()
     finished = 0

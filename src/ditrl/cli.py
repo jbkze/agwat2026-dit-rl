@@ -117,7 +117,7 @@ def cmd_batch(args) -> None:
 def cmd_getoptis(args) -> None:
     from ditrl import getoptis_oracle
     left = getoptis_oracle.run(Plan.load(args.plan), args.runs / "getoptis", args.workers,
-                               args.limit)
+                               args.limit, args.shard)
     raise SystemExit(0 if left == 0 or args.limit else 3)
 
 
@@ -172,6 +172,8 @@ def main() -> None:
     getoptis.add_argument("action", choices=["oracle"])
     getoptis.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 1) - 1))
     getoptis.add_argument("--limit", type=int, help="only the first N open cases (smoke test)")
+    getoptis.add_argument("--shard", type=_shard_arg, metavar="I/N",
+                          help="only part I of N contiguous parts of the cases")
     getoptis.set_defaults(func=cmd_getoptis)
 
     args = parser.parse_args()
