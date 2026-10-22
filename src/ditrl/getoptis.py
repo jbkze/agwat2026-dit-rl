@@ -543,7 +543,9 @@ class CompiledYields:
     def __init__(self, years: Sequence[int] = range(1982, 2018), soil: str = "Sand",
                  crop: str = "Maize", start: str = "05/01", end: str = "11/09",
                  initial_water: str = "PWP", weather: str = "aquacrop:champion_climate.txt",
-                 rain: bool = True) -> None:
+                 rain: bool = True, max_irr: float | None = None) -> None:
+        """`max_irr` caps every single event (mm); None keeps AquaCrop's default of 25 mm, as
+        the original setup does."""
         from ditrl.sites import Site, new_model  # first: prepares the AquaCrop fork for import
         from aquacrop import IrrigationManagement  # noqa: I001
         from ditrl.compiled.season import StartStates
@@ -555,8 +557,10 @@ class CompiledYields:
                                            "depth_layer": [1], "value": [initial_water]},
                     train_years=self.years, val_years=[], test_years=[], budgets=[])
 
+        cap = {} if max_irr is None else {"MaxIrr": float(max_irr)}
+
         def initialized(year: int):
-            model = new_model(site, year, IrrigationManagement(irrigation_method=5))
+            model = new_model(site, year, IrrigationManagement(irrigation_method=5, **cap))
             model._initialize()
             return model
 
@@ -576,6 +580,28 @@ class CompiledYields:
 
     def __call__(self, depths_mm: np.ndarray) -> np.ndarray:
         return self.evaluate_many(depths_mm[None])[0]
+
+
+def _run_chunk(model_kwargs: dict, settings: list[Settings], seeds: list[int]) -> list[Result]:
+    """One worker of run_parallel: its own compiled model, its runs side by side, one thread."""
+    from numba import set_num_threads
+    set_num_threads(1)
+    model = CompiledYields(**model_kwargs)
+    return run_many(model, settings, [MatlabRandom(s) for s in seeds])
+
+
+def run_parallel(model_kwargs: dict, settings: Sequence[Settings], seeds: Sequence[int],
+                 workers: int) -> list[Result]:
+    """run_many spread over `workers` processes, each with its own CompiledYields(**model_kwargs).
+    With many runs the time goes to the operators of the genetic algorithm (Python), which this
+    spreads over the cores. Each run is still exactly `run` with its settings and seed."""
+    from concurrent.futures import ProcessPoolExecutor
+    chunks = [c for c in np.array_split(np.arange(len(settings)), workers) if len(c)]
+    with ProcessPoolExecutor(len(chunks)) as pool:
+        futures = [pool.submit(_run_chunk, model_kwargs, [settings[i] for i in c],
+                               [int(seeds[i]) for i in c]) for c in chunks]
+        parts = [f.result() for f in futures]
+    return [r for part in parts for r in part]
 
 
 if __name__ == "__main__":  # quick self-check; the bit-for-bit comparison with Octave lives outside
