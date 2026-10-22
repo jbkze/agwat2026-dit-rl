@@ -1,6 +1,6 @@
 """AquaCrop's daily step, compiled, over a batch of seasons.
 
-The fork's daily step (`aquacrop.timestep.run_single_timestep`) is Python code around the solver functions. Here the same step is one compiled function: the model state of each season is one entry of a structured array, the crop parameters of each season another one, and `SeasonBatch.advance` runs days for all seasons of the batch in parallel. Each season starts from a started model (`ditrl.sites.SeasonStarts`), so the model setup and the first day stay with the fork.
+The fork's daily step (`aquacrop.timestep.run_single_timestep`) is Python code around the solver functions. Here the same step is one compiled function: the model state of each season is one entry of a structured array, the crop parameters of each season another one, and `SeasonBatch.advance` runs days for all seasons of the batch in parallel. `StartStates` builds the start of each year's season once from a started model of the fork (so the model setup and the first day stay with the fork) and afterwards starts seasons by copying arrays.
 
 Only the setup of this study is supported: one season that starts at planting, irrigation method 5 (the caller sets the depth of each day), no water table. `SeasonBatch` refuses any other model. Without a water table, capillary rise and groundwater inflow are zero and the field capacities are not adjusted, and with method 5 there is no pre-irrigation, so those four functions are left out.
 
@@ -30,6 +30,7 @@ from ditrl.compiled.rainfall_partition import rainfall_partition
 from ditrl.compiled.root_development import root_development
 from ditrl.compiled.soil_evaporation import soil_evaporation
 from ditrl.compiled.transpiration import transpiration
+from ditrl.sites import SeasonStarts
 
 DEPTH_SET_BY_CALLER = 5  # the only irrigation method supported here
 NO_WATER_TABLE = 0
@@ -43,6 +44,7 @@ INT_FIELDS = ("dap", "delayed_cds", "day_submerged", "age_days", "age_days_ns", 
 EXTRA_FIELDS = ("dzsum",)  # cumulative depths of the profile, capped on the first rainy day
 
 OUTPUT_TABLES = ("water_storage", "water_flux", "crop_growth", "water_stress")
+OUTPUT_COLUMNS = (15, 16, 17, 8)  # columns of the fork's daily tables, for 12 compartments
 FINAL_COLUMNS = ("dry_yield", "fresh_yield", "yield_potential", "irrigation", "harvest_step")
 
 
@@ -346,21 +348,25 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
 @njit(parallel=True, cache=True)
 def _advance(state, crop, weather, in_window, harvest_today, last_day, t_now, finished, depths,
              n_days, prof0, soil, field_season, field_fallow, irr, co2, evap_time_steps,
-             water_storage, water_flux, crop_growth, water_stress, final):
+             record_outputs, water_storage, water_flux, crop_growth, water_stress, final):
     """Up to `n_days` days for every unfinished season: the season's depth on the first day, then
-    no irrigation, as one decision interval of the environment."""
+    no irrigation, as one decision interval of the environment. Without `record_outputs` every day
+    writes its output rows into row 0."""
     for b in prange(state.shape[0]):
         for k in range(n_days):
             if finished[b]:
                 break
             t = t_now[b]
+            row = 0
+            if record_outputs:
+                row = t
             depth = 0.0
             if k == 0:
                 depth = depths[b]
             done = _day(state[b], crop[b], t, weather[b, t], in_window[b, t], harvest_today[b, t],
                         last_day[b, t], depth, prof0, soil, field_season, field_fallow, irr,
-                        co2[b, 0], co2[b, 1], evap_time_steps, water_storage[b, t],
-                        water_flux[b, t], crop_growth[b, t], water_stress[b, t], final[b])
+                        co2[b, 0], co2[b, 1], evap_time_steps, water_storage[b, row],
+                        water_flux[b, row], crop_growth[b, row], water_stress[b, row], final[b])
             finished[b] = done
             if not done:
                 t_now[b] = t + 1
@@ -413,96 +419,156 @@ def _exact_copy(record, key, value) -> None:
         raise ValueError(f"field {key}: {value!r} does not fit its type {record[key].dtype}")
 
 
+def _check(model, first) -> None:
+    """Refuse a model outside the supported setup, or one that cannot share a batch with `first`."""
+    p, clock = model._param_struct, model._clock_struct
+    if p.water_table != NO_WATER_TABLE:
+        raise ValueError("a water table is not supported")
+    if p.IrrMngt.irrigation_method != DEPTH_SET_BY_CALLER:
+        raise ValueError("only irrigation method 5 (depth set by the caller) is supported")
+    if clock.n_seasons != 1 or clock.sim_off_season or clock.season_counter != 0:
+        raise ValueError("only one season that starts at planting is supported")
+    prof, ref = p.Soil.Profile, first._param_struct.Soil.Profile
+    for name in SoilProfileNT._fields:
+        if name != "dzsum" and not np.array_equal(getattr(prof, name), getattr(ref, name)):
+            raise ValueError(f"all seasons of a batch need the same soil ({name} differs)")
+    if len(clock.time_span) != len(first._clock_struct.time_span):
+        raise ValueError("all seasons of a batch need simulation periods of equal length")
+
+
+def _field(fm) -> tuple:
+    return (bool(fm.sr_inhb), bool(fm.bunds), float(fm.z_bund), float(fm.curve_number_adj_pct),
+            bool(fm.mulches), float(fm.f_mulch), float(fm.mulch_pct))
+
+
+def _site_setup(model) -> dict:
+    """Soil and management, shared by every season of a site."""
+    p = model._param_struct
+    soil, im = p.Soil, p.IrrMngt
+    return {
+        "prof": soil.Profile,
+        "soil": (float(soil.z_top), int(soil.nComp), float(soil.cn), float(soil.adj_cn),
+                 float(soil.z_cn), float(soil.z_germ), float(soil.evap_z_min),
+                 float(soil.evap_z_max), float(soil.rew), float(soil.kex), float(soil.fwcc),
+                 float(soil.f_wrel_exp), float(soil.f_evap)),
+        "field_season": _field(p.FieldMngt),
+        "field_fallow": _field(p.FallowFieldMngt),
+        "irr": (int(im.irrigation_method), np.asarray(im.SMT, float), float(im.AppEff),
+                float(im.MaxIrr), int(im.IrrInterval), np.asarray(im.Schedule, float),
+                float(im.MaxIrrSeason), float(im.WetSurf), float(im.NetIrrSMT)),
+        "evap_time_steps": int(model._clock_struct.evap_time_steps),
+    }
+
+
+def _season_arrays(model, state_dtype, crop_dtype) -> dict[str, np.ndarray]:
+    """Everything that differs between seasons, for one started model, each array with a leading
+    dimension of 1: state, crop, weather, the calendar of the season and the output rows so far."""
+    clock = model._clock_struct
+    span = clock.time_span
+    steps = len(span) - 1
+    planting, harvest = clock.planting_dates[0], clock.harvest_dates[0]
+    state = np.zeros(1, state_dtype)
+    for key, value in vars(model._init_cond).items():
+        if value is not None:
+            _exact_copy(state[0], key, value)
+    state[0]["dzsum"] = model._param_struct.Soil.Profile.dzsum
+    crop_nt = _crop_tuple(model)
+    crop = np.zeros(1, crop_dtype)
+    for key in crop.dtype.names:
+        _exact_copy(crop[0], key, getattr(crop_nt, key))
+    arrays = {
+        "state": state,
+        "crop": crop,
+        "weather": np.array(model._weather[:steps, :4], dtype=np.float64)[None],
+        "in_window": np.asarray((planting <= span[:-1]) & (span[:-1] <= harvest))[None],
+        "harvest_today": np.asarray(span[1:] == harvest)[None],
+        "last_day": np.asarray(span[1:] >= clock.simulation_end_date)[None],
+        "t_now": np.array([clock.time_step_counter], np.int64),
+        "finished": np.array([clock.model_is_finished]),
+        "co2": np.array([[model._param_struct.CO2.current_concentration,
+                          model._param_struct.CO2.ref_concentration]]),
+        "final": np.full((1, len(FINAL_COLUMNS)), np.nan),
+    }
+    for name in OUTPUT_TABLES:
+        arrays[name] = np.asarray(getattr(model._outputs, name), float)[None, :steps]
+    return arrays
+
+
+class StartStates:
+    """Start states of the seasons of one site. A season's start is built once per year from a
+    started model of the fork (`ditrl.sites.SeasonStarts`, which also runs the first day); after
+    that, starting a season means copying arrays."""
+
+    def __init__(self, site):
+        self.site = site
+        self._models = SeasonStarts(site)
+        self._first = None
+        self._setup: dict | None = None
+        self._dtypes: tuple | None = None
+        self._seasons: dict[int, dict[str, np.ndarray]] = {}
+
+    def season(self, year: int) -> dict[str, np.ndarray]:
+        """The start of the season of `year` (built on first use, then kept)."""
+        if year not in self._seasons:
+            model = self._models(year)
+            if self._first is None:
+                self._first = model
+                self._setup = _site_setup(model)
+                dzsum = model._param_struct.Soil.Profile.dzsum
+                self._dtypes = (_state_dtype(model._init_cond)
+                                + [("dzsum", np.float64, dzsum.shape)],
+                                _crop_dtype(_crop_tuple(model)))
+            _check(model, self._first)
+            self._seasons[year] = _season_arrays(model, *self._dtypes)
+        return self._seasons[year]
+
+    def batch(self, years, record_outputs: bool = False) -> SeasonBatch:
+        """A batch with one season per entry of `years`, each at its start. With `record_outputs`
+        the daily output tables of every season are kept (memory grows with the batch); without,
+        only the state and the final values are."""
+        parts = [self.season(int(y)) for y in years]
+        arrays = {key: np.concatenate([p[key] for p in parts])
+                  for key in parts[0] if record_outputs or key not in OUTPUT_TABLES}
+        return SeasonBatch(self._setup, arrays, record_outputs)
+
+    def reset(self, batch: SeasonBatch, indices, years) -> None:
+        """Put the seasons `indices` of the batch back to the start of `years`."""
+        for b, year in zip(indices, years):
+            for key, value in self.season(int(year)).items():
+                if key in OUTPUT_TABLES and not batch.record_outputs:
+                    continue
+                getattr(batch, key)[b] = value[0]
+
+
 class SeasonBatch:
-    """Seasons that run together through the compiled daily step. All models must come from the
-    same site (same soil and management) and must be started (`SeasonStarts`)."""
+    """Seasons that run together through the compiled daily step, made by `StartStates.batch`."""
 
-    def __init__(self, models: list):
-        first = models[0]
-        p = first._param_struct
-        self._check(models)
-        n = len(models)
+    def __init__(self, setup: dict, arrays: dict[str, np.ndarray], record_outputs: bool):
+        self.prof = setup["prof"]
+        self.soil = setup["soil"]
+        self.field_season = setup["field_season"]
+        self.field_fallow = setup["field_fallow"]
+        self.irr = setup["irr"]
+        self.evap_time_steps = setup["evap_time_steps"]
+        self.record_outputs = record_outputs
+        for key, value in arrays.items():
+            setattr(self, key, value)
+        if not record_outputs:  # one row per season and table, overwritten every day
+            n = len(self.state)
+            for name, columns in zip(OUTPUT_TABLES, OUTPUT_COLUMNS):
+                setattr(self, name, np.zeros((n, 1, columns)))
 
-        self.state = np.zeros(n, _state_dtype(first._init_cond)
-                              + [("dzsum", np.float64, p.Soil.Profile.dzsum.shape)])
-        crops = [_crop_tuple(m) for m in models]
-        self.crop = np.zeros(n, _crop_dtype(crops[0]))
-        steps = len(first._clock_struct.time_span) - 1
-        self.weather = np.zeros((n, steps, 4))
-        self.in_window = np.zeros((n, steps), np.bool_)
-        self.harvest_today = np.zeros((n, steps), np.bool_)
-        self.last_day = np.zeros((n, steps), np.bool_)
-        self.t_now = np.zeros(n, np.int64)
-        self.finished = np.zeros(n, np.bool_)
-        self.co2 = np.zeros((n, 2))
-        self.outputs = {name: np.array([np.asarray(getattr(m._outputs, name), float)[:steps]
-                                        for m in models]) for name in OUTPUT_TABLES}
-        self.final = np.full((n, len(FINAL_COLUMNS)), np.nan)
-
-        for b, (m, crop) in enumerate(zip(models, crops)):
-            for key, value in vars(m._init_cond).items():
-                if value is not None:
-                    _exact_copy(self.state[b], key, value)
-            self.state[b]["dzsum"] = m._param_struct.Soil.Profile.dzsum
-            for key in self.crop.dtype.names:
-                _exact_copy(self.crop[b], key, getattr(crop, key))
-            clock = m._clock_struct
-            span = clock.time_span
-            planting, harvest = clock.planting_dates[0], clock.harvest_dates[0]
-            self.weather[b] = np.array(m._weather[:steps, :4], dtype=np.float64)
-            self.in_window[b] = (planting <= span[:-1]) & (span[:-1] <= harvest)
-            self.harvest_today[b] = span[1:] == harvest
-            self.last_day[b] = span[1:] >= clock.simulation_end_date
-            self.t_now[b] = clock.time_step_counter
-            self.finished[b] = clock.model_is_finished
-            self.co2[b] = (m._param_struct.CO2.current_concentration,
-                           m._param_struct.CO2.ref_concentration)
-
-        soil, im = p.Soil, p.IrrMngt
-        self.prof = soil.Profile
-        self.soil = (float(soil.z_top), int(soil.nComp), float(soil.cn), float(soil.adj_cn),
-                     float(soil.z_cn), float(soil.z_germ), float(soil.evap_z_min),
-                     float(soil.evap_z_max), float(soil.rew), float(soil.kex), float(soil.fwcc),
-                     float(soil.f_wrel_exp), float(soil.f_evap))
-        self.field_season = self._field(p.FieldMngt)
-        self.field_fallow = self._field(p.FallowFieldMngt)
-        self.irr = (int(im.irrigation_method), np.asarray(im.SMT, float), float(im.AppEff),
-                    float(im.MaxIrr), int(im.IrrInterval), np.asarray(im.Schedule, float),
-                    float(im.MaxIrrSeason), float(im.WetSurf), float(im.NetIrrSMT))
-        self.evap_time_steps = int(first._clock_struct.evap_time_steps)
-
-    @staticmethod
-    def _field(fm) -> tuple:
-        return (bool(fm.sr_inhb), bool(fm.bunds), float(fm.z_bund),
-                float(fm.curve_number_adj_pct), bool(fm.mulches), float(fm.f_mulch),
-                float(fm.mulch_pct))
-
-    @staticmethod
-    def _check(models: list) -> None:
-        first = models[0]
-        for m in models:
-            p, clock = m._param_struct, m._clock_struct
-            if p.water_table != NO_WATER_TABLE:
-                raise ValueError("a water table is not supported")
-            if p.IrrMngt.irrigation_method != DEPTH_SET_BY_CALLER:
-                raise ValueError("only irrigation method 5 (depth set by the caller) is supported")
-            if clock.n_seasons != 1 or clock.sim_off_season or clock.season_counter != 0:
-                raise ValueError("only one season that starts at planting is supported")
-            prof, ref = p.Soil.Profile, first._param_struct.Soil.Profile
-            for name in SoilProfileNT._fields:
-                if name != "dzsum" and not np.array_equal(getattr(prof, name), getattr(ref, name)):
-                    raise ValueError(f"all seasons of a batch need the same soil ({name} differs)")
-            if len(clock.time_span) != len(first._clock_struct.time_span):
-                raise ValueError("all seasons of a batch need simulation periods of equal length")
+    @property
+    def outputs(self) -> dict[str, np.ndarray]:
+        return {name: getattr(self, name) for name in OUTPUT_TABLES}
 
     def advance(self, depths, days: int = 1) -> None:
         """Run `days` days of every unfinished season, with depth[b] mm on the first day."""
-        o = self.outputs
         _advance(self.state, self.crop, self.weather, self.in_window, self.harvest_today,
                  self.last_day, self.t_now, self.finished, np.asarray(depths, np.float64),
                  int(days), self.prof, self.soil, self.field_season, self.field_fallow, self.irr,
-                 self.co2, self.evap_time_steps, o["water_storage"], o["water_flux"],
-                 o["crop_growth"], o["water_stress"], self.final)
+                 self.co2, self.evap_time_steps, self.record_outputs, self.water_storage,
+                 self.water_flux, self.crop_growth, self.water_stress, self.final)
 
     def state_of(self, b: int) -> dict[str, np.ndarray]:
         """Every number of the state of season b, as the fork's state fields."""

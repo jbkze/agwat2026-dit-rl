@@ -102,11 +102,12 @@ def run_season(case: Case, pattern: dict, starts: SeasonStarts) -> dict[str, np.
     return season
 
 
-def run_season_compiled(case: Case, pattern: dict, starts: SeasonStarts) -> dict[str, np.ndarray]:
+def run_season_compiled(case: Case, pattern: dict, starts) -> dict[str, np.ndarray]:
     """The same season through the compiled daily step (`ditrl.compiled.season`), one day at a
-    time, with the same records as `run_season`."""
-    from ditrl.compiled.season import SeasonBatch
-    batch = SeasonBatch([starts(case.year)])
+    time, with the same records as `run_season`. `starts` is the site's `StartStates`, which keeps
+    one start per year, so the seven patterns of a year also check that a start is reused
+    unchanged."""
+    batch = starts.batch([case.year], record_outputs=True)
     states = [batch.state_of(0)]
     depths = daily_depths(pattern, case.year)
     while not batch.finished[0]:
@@ -132,12 +133,17 @@ def run_cases(plan: Plan, ports: list[str] | None = None,
     else:
         context = contextlib.nullcontext()
     simulate = run_season_compiled if compiled_season else run_season
+    if compiled_season:
+        from ditrl.compiled.season import StartStates
+        make_starts = StartStates
+    else:
+        make_starts = SeasonStarts
     with context:
-        starts: dict[str, SeasonStarts] = {}  # new templates: the start day also runs with the ports
+        starts: dict = {}  # new starts per site: the start day also runs with the ports
 
         def run(case: Case) -> dict[str, np.ndarray]:
             if case.site.name not in starts:
-                starts[case.site.name] = SeasonStarts(case.site)
+                starts[case.site.name] = make_starts(case.site)
             return simulate(case, patterns[case.pattern], starts[case.site.name])
 
         run(chosen[0])  # warm-up: compiles the ports and builds the first template
@@ -160,7 +166,9 @@ def _label(case: Case) -> str:
     return f"{case.site.name},{case.year},{case.pattern}"
 
 
-def record(plan: Plan) -> None:
+def record(plan: Plan) -> int:
+    """Record the reference seasons with the fork. Returns how many of them differ from the
+    digest that was there before (0 when there was none)."""
     cfg = plan.raw["golden"]
     chosen, seasons, seconds = run_cases(plan)
     fields = sorted({key for s in seasons for key in s})
@@ -189,10 +197,12 @@ def record(plan: Plan) -> None:
     digest_path.write_text("\n".join(lines) + "\n")
     print(f"{len(seasons)} seasons, {seconds * 1000:.1f} ms per season, written to {path.name} "
           f"({path.stat().st_size / 1e6:.1f} MB) and {digest_path.name}")
+    changed = 0
     if old is not None and old != lines:
         changed = sum(a != b for a, b in zip(old[1:], lines[1:])) + abs(len(old) - len(lines))
         print(f"WARNING: {changed} seasons differ from the digest in git: the fork, the platform or "
               "the plan produce different reference seasons than before")
+    return changed
 
 
 def load_reference(plan: Plan) -> tuple[dict[str, np.ndarray], Path]:
