@@ -200,6 +200,36 @@ golden:
     random_daily:        {every: 1, depths: [0, 0, 0, 2, 5, 10, 25], seed: 1}
     budget_used_up:      {every: 5, depths: [34], budget: 200}
 
+# --- GET-OPTIS oracle --------------------------------------------------------------------------------
+#   ditrl [--runs DIR] getoptis oracle [--workers N]     DIR/getoptis/cases.jsonl, resumable
+# The best schedule of every year with the year's weather known (EA-DS), found by GET-OPTIS
+# (src/ditrl/getoptis.py, the port of the MATLAB code) on the compiled crop model, for every context,
+# year and budget, in two action spaces:
+#   continuous   GET-OPTIS as it is: events on any day, volumes between minvol and maxvol
+#   agents       the same search, its schedule decoded onto the agents' decisions: every `interval`
+#                days from the first decision day on, the largest allowed depth not above the water
+#                scheduled since the last decision (the rest carries over)
+# Each case gets rounds of `runs.round` GET-OPTIS runs until the best value has risen by at most
+# `runs.converged_within` t/ha in the last round, at most `runs.max` runs. Single events are not
+# capped (max_irr), as for the agents; AquaCrop's default of 25 mm kept GET-OPTIS below the
+# manuscript's values (2026-10-22).
+getoptis_oracle:
+  contexts:
+    tunis:      {site: tunis, years: [1979, 2001]}        # tunis_climate.txt ends on 2002-05-31
+    tunis_rain: {site: tunis, rain: true, years: [1979, 2001]}
+    nebraska:   {site: nebraska, years: [1995, 2094]}
+  # median water of the plan's full_irrigation rule over these years (2026-10-22)
+  demand_mm: {tunis: 952, tunis_rain: 897, nebraska: 438}
+  demand_shares: [0.15, 0.3, 0.5, 0.8]
+  fixed_budgets: site         # and every non-zero budget of the site, as in the experiments
+  season_days: {tunis: 134, tunis_rain: 134, nebraska: 150}   # days in which events may fall
+  actions:
+    continuous: {}
+    agents: {interval: 5, first_day: 1, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]}
+  settings: {popsize: 100, endgen: 200, stagnation: 20}
+  max_irr: 1000
+  runs: {round: 10, max: 100, converged_within: 0.02}
+
 # --- Speed of the crop model -----------------------------------------------------------------------
 #   ditrl [--runs DIR] speed [--with-golden]   seasons per second, the fork against the compiled
 #                                              daily step; writes DIR/speed/speed.json

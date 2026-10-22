@@ -1,0 +1,161 @@
+"""The GET-OPTIS oracle of every context, year and budget (plan section `getoptis_oracle`).
+
+Every case is one year, one budget and one action space. Its runs go in rounds through `ditrl.getoptis.run_many` on the compiled crop model until the best value no longer rises; the cases are spread over worker processes, and every finished case is appended to `cases.jsonl` at once, so a stopped job continues where it stopped.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+
+from ditrl.plan import Plan
+from ditrl.sites import inclusive_range
+
+_MODELS: dict = {}   # per worker process: compiled yield models by (context, year)
+
+
+def cases(plan: Plan) -> list[dict]:
+    """Every case of the oracle: share budgets first, then the fixed ones, year by year."""
+    cfg = plan.raw["getoptis_oracle"]
+    found = []
+    for kind in ("share", "fixed"):
+        for name, ctx in cfg["contexts"].items():
+            site = plan.sites[ctx["site"]]
+            if kind == "share":
+                budgets = [round(cfg["demand_mm"][name] * s) for s in cfg["demand_shares"]]
+            else:
+                budgets = [b for b in site.budgets if b > 0]
+            for year in inclusive_range(ctx["years"]):
+                for budget in budgets:
+                    for actions in cfg["actions"]:
+                        found.append({"context": name, "year": year, "budget_mm": float(budget),
+                                      "budget_kind": kind, "actions": actions})
+    return found
+
+
+def case_id(case: dict) -> str:
+    return f"{case['context']}_{case['year']}_B{case['budget_mm']:g}_{case['actions']}"
+
+
+def decode(rows: np.ndarray, interval: int, first_day: int, depths: np.ndarray) -> np.ndarray:
+    """Schedules (mm per day) onto the agents' decisions: on each decision day the largest
+    allowed depth not above the water scheduled since the previous decision; the rest carries
+    over, so the decoded schedule never uses more water than the original one."""
+    out = np.zeros_like(rows)
+    for i, row in enumerate(rows):
+        carry = row[:first_day].sum()
+        for t in range(first_day, row.shape[0], interval):
+            water = carry + row[t:t + interval].sum()
+            pick = depths[depths <= water + 1e-9].max()
+            out[i, t] = pick
+            carry = water - pick
+    return out
+
+
+class DecodedYields:
+    """A yield model that evaluates schedules after `decode`."""
+
+    def __init__(self, model, interval: int, first_day: int, depths):
+        self.model, self.interval, self.first_day = model, interval, first_day
+        self.depths = np.asarray(depths, float)
+
+    def evaluate_many(self, rows: np.ndarray) -> np.ndarray:
+        return self.model.evaluate_many(decode(rows, self.interval, self.first_day, self.depths))
+
+
+def _model(plan: Plan, context: str, year: int):
+    from ditrl.getoptis import CompiledYields
+    key = (context, year)
+    if key not in _MODELS:
+        cfg = plan.raw["getoptis_oracle"]
+        ctx = cfg["contexts"][context]
+        site = plan.sites[ctx["site"]]
+        iwc = site.initial_water_content
+        model = CompiledYields(years=[year], soil=site.soil, crop=site.crop,
+                               start=site.planting_date, end=site.season_end,
+                               weather=site.weather, rain=ctx.get("rain", site.rain),
+                               max_irr=cfg["max_irr"], initial_water=iwc)
+        _MODELS[key] = model
+    return _MODELS[key]
+
+
+def solve(plan: Plan, case: dict, seed: int) -> dict:
+    """All runs of one case, in rounds, until the best value has settled."""
+    from numba import set_num_threads
+
+    from ditrl.getoptis import MatlabRandom, Settings, run_many
+    set_num_threads(1)
+    cfg = plan.raw["getoptis_oracle"]
+    t0 = time.perf_counter()
+    model = _model(plan, case["context"], case["year"])
+    action = cfg["actions"][case["actions"]]
+    if action:
+        model = DecodedYields(model, action["interval"], action["first_day"], action["depths"])
+    st = replace(Settings(), watervol_mm=case["budget_mm"],
+                 season=cfg["season_days"][case["context"]], **cfg["settings"])
+    rule = cfg["runs"]
+    values, calendars, evaluations = [], [], 0
+    converged = False
+    while len(values) < rule["max"]:
+        seeds = [seed * 1000 + len(values) + i for i in range(rule["round"])]
+        results = run_many(model, [st] * len(seeds), [MatlabRandom(s) for s in seeds])
+        before = max(values) if values else -np.inf
+        values += [r.best_value for r in results]
+        calendars += [r.best_calendar / st.multi for r in results]
+        evaluations += sum(r.evaluations for r in results)
+        if len(values) > rule["round"] and max(values) - before <= rule["converged_within"]:
+            converged = True
+            break
+    best = int(np.argmax(values))
+    schedule = calendars[best][None]
+    if action:
+        schedule = decode(schedule, action["interval"], action["first_day"],
+                          np.asarray(action["depths"], float))
+    return {**case, "id": case_id(case), "best_yield_t_ha": float(values[best]),
+            "best_schedule_mm": np.round(schedule[0], 6).tolist(),
+            "irrigation_mm": float(schedule[0].sum()), "runs": len(values),
+            "run_best_values": values, "converged": converged, "evaluations": evaluations,
+            "seconds": round(time.perf_counter() - t0, 1), "seed": seed}
+
+
+def _solve_in_worker(plan_raw: dict, case: dict, seed: int) -> dict:
+    return solve(Plan(plan_raw), case, seed)
+
+
+def run(plan: Plan, out_dir: Path, workers: int, limit: int | None = None) -> int:
+    """Solve every case not yet in out_dir/cases.jsonl; returns the number of open cases left."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "cases.jsonl"
+    done = set()
+    if path.exists():
+        done = {json.loads(line)["id"] for line in path.read_text().splitlines() if line.strip()}
+    todo = [(i, c) for i, c in enumerate(cases(plan)) if case_id(c) not in done]
+    if limit is not None:   # a smoke test: only the first open cases
+        todo = todo[:limit]
+    total = len(cases(plan))
+    print(f"{total} cases, {len(done)} done, {len(todo)} to solve with {workers} workers")
+    t0 = time.perf_counter()
+    finished = 0
+    with ProcessPoolExecutor(workers) as pool, path.open("a") as f:
+        futures = [pool.submit(_solve_in_worker, plan.raw, c, i) for i, c in todo]
+        for future in as_completed(futures):
+            result = future.result()
+            f.write(json.dumps(result) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+            finished += 1
+            elapsed = time.perf_counter() - t0
+            (out_dir / "progress.json").write_text(json.dumps(
+                {"step": "getoptis oracle", "done_this_run": finished, "done": len(done) + finished,
+                 "total": total, "seconds": round(elapsed, 1)}))
+            if finished % 20 == 0 or finished == len(todo):
+                print(f"{len(done) + finished} of {total} cases, {elapsed / 60:.1f} min")
+    (out_dir / "summary.json").write_text(json.dumps({"cases": total, "solved": len(done) + finished}))
+    (out_dir / "DONE").write_text("")
+    return total - len(done) - finished

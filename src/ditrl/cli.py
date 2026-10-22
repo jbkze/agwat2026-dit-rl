@@ -9,6 +9,7 @@
     ditrl golden  record | compare [--ports]   reference seasons of the crop model, compiled ports
     ditrl speed   [--with-golden]              seasons per second, fork against compiled step
     ditrl batch   check | run <selection>      DRL training in batches of agents (ditrl.batch)
+    ditrl getoptis oracle [--workers N]        GET-OPTIS oracle of every year and budget
 
 A selection is any mix of stages ("stage1") and experiment names from config/plan.yaml.
 `--runs` sets the folder of the raw job results (default runs/); the runs of several machines
@@ -113,6 +114,13 @@ def cmd_batch(args) -> None:
     run(plan, Store(args.runs), args.selection, args.max_agents, args.envs_per_agent)
 
 
+def cmd_getoptis(args) -> None:
+    from ditrl import getoptis_oracle
+    left = getoptis_oracle.run(Plan.load(args.plan), args.runs / "getoptis", args.workers,
+                               args.limit)
+    raise SystemExit(0 if left == 0 or args.limit else 3)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ditrl", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -160,6 +168,11 @@ def main() -> None:
                        help="1 collects as stable-baselines3 does; more changed learning "
                             "with the stepwise reward")
     batch.set_defaults(func=cmd_batch)
+    getoptis = commands.add_parser("getoptis", help="GET-OPTIS oracle of every year and budget")
+    getoptis.add_argument("action", choices=["oracle"])
+    getoptis.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 1) - 1))
+    getoptis.add_argument("--limit", type=int, help="only the first N open cases (smoke test)")
+    getoptis.set_defaults(func=cmd_getoptis)
 
     args = parser.parse_args()
     args.func(args)

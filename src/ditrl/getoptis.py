@@ -323,6 +323,8 @@ def mutate(
     with the events moved so far, unsorted and not rescaled to the budget.
     """
     days, water = days.astype(float), water.astype(float)
+    if st.mindt == 0:
+        return _mutate_no_gap(days, water, st, rng)
     oldwater = water.copy()
     first = True
     while np.any(np.diff(days) <= st.mindt) or first:
@@ -343,6 +345,66 @@ def mutate(
         first = False
     total = seqsum(water)
     return days, (oldwater if total == 0 else water / total * st.watervol)
+
+
+def _mround_scalar(x: float) -> float:
+    """mround for one number, without numpy's overhead (same result)."""
+    t = math.trunc(x)
+    return float(t + math.copysign(1.0, x)) if abs(x - t) >= 0.5 else float(t)
+
+
+def _mutate_no_gap(days: np.ndarray, water: np.ndarray, st: Settings,
+                   rng: MatlabRandom) -> tuple[np.ndarray, np.ndarray]:
+    """`mutate` for mindt = 0, with the same random draws in the same order and the same result.
+
+    With mindt = 0 a day is free if no other event lies on it and it lies in 1 .. season - 1
+    (GO_Mutate.m's ranges exclude the last day). The nearest free day to the target is found by
+    looking outward from it, the smaller day first, which is the first minimum that
+    `argmin(abs(free - target))` returns over the sorted free days."""
+    oldwater = water.copy()
+    last = st.season - 1   # largest free day
+    first = True
+    while first or np.any(np.diff(days) <= 0):
+        taken = np.zeros(st.season + 2, np.int64)
+        for day in days:
+            if 1 <= day <= last:
+                taken[int(day)] += 1
+        for d in range(len(days)):
+            own = int(days[d]) if 1 <= days[d] <= last else -1
+            if own >= 0:
+                taken[own] -= 1
+            if not (taken[1:last + 1] == 0).any():   # no free day: GO_Mutate.m:26 returns
+                return days, water
+            target = _mround_scalar(days[d] + rng.normrnd(0, st.dt))
+            pick = _nearest_free(taken, int(target), last)
+            days[d] = float(pick)
+            taken[pick] += 1
+            water[d] = max(0.0, _mround_scalar(water[d] + rng.normrnd(0, st.dw)))
+        order = np.argsort(days, kind="stable")
+        days, water = days[order], water[order]
+        first = False
+    total = seqsum(water)
+    return days, (oldwater if total == 0 else water / total * st.watervol)
+
+
+def _nearest_free(taken: np.ndarray, target: int, last: int) -> int:
+    """The free day in 1 .. last nearest to target, the smaller one on a tie."""
+    if target < 1:
+        d = 1
+        while taken[d]:
+            d += 1
+        return d
+    if target > last:
+        d = last
+        while taken[d]:
+            d -= 1
+        return d
+    for k in range(last):
+        if target - k >= 1 and not taken[target - k]:
+            return target - k
+        if target + k <= last and not taken[target + k]:
+            return target + k
+    raise RuntimeError("no free day")   # excluded by the caller
 
 
 # --- the algorithm ------------------------------------------------------------------------------
@@ -542,10 +604,12 @@ class CompiledYields:
 
     def __init__(self, years: Sequence[int] = range(1982, 2018), soil: str = "Sand",
                  crop: str = "Maize", start: str = "05/01", end: str = "11/09",
-                 initial_water: str = "PWP", weather: str = "aquacrop:champion_climate.txt",
+                 initial_water: str | dict = "PWP",
+                 weather: str = "aquacrop:champion_climate.txt",
                  rain: bool = True, max_irr: float | None = None) -> None:
         """`max_irr` caps every single event (mm); None keeps AquaCrop's default of 25 mm, as
-        the original setup does."""
+        the original setup does. `initial_water` is a water content of the whole profile ("PWP",
+        "FC") or the keywords of AquaCrop's InitialWaterContent."""
         from ditrl.sites import Site, new_model  # first: prepares the AquaCrop fork for import
         from aquacrop import IrrigationManagement  # noqa: I001
         from ditrl.compiled.season import StartStates
@@ -553,8 +617,9 @@ class CompiledYields:
         self.years = list(years)
         site = Site(name="getoptis", weather=weather, rain=rain, soil=soil, crop=crop,
                     planting_date=start, season_end=end,
-                    initial_water_content={"wc_type": "Prop", "method": "Layer",
-                                           "depth_layer": [1], "value": [initial_water]},
+                    initial_water_content=(initial_water if isinstance(initial_water, dict)
+                                           else {"wc_type": "Prop", "method": "Layer",
+                                                 "depth_layer": [1], "value": [initial_water]}),
                     train_years=self.years, val_years=[], test_years=[], budgets=[])
 
         cap = {} if max_irr is None else {"MaxIrr": float(max_irr)}
