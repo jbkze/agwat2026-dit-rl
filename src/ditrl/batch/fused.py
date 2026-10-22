@@ -241,9 +241,28 @@ class FusedAgents:
         self.m_vf, self.v_vf = np.zeros_like(self.vf_flat), np.zeros_like(self.vf_flat)
         self.m_ls, self.v_ls = np.zeros_like(self.log_std), np.zeros_like(self.log_std)
         self.adam_steps = np.zeros(self.n_agents, np.int64)
+        self.rng = np.random.default_rng(int(seeds[0]) + 12345)
 
     def act(self, obs, masks, deterministic: bool = False):
-        return self.ref.act(obs, masks, deterministic)
+        """As Agents.act, compiled (see `act`), with random numbers from this group's generator."""
+        import torch
+        o = np.ascontiguousarray(obs.numpy(), np.float32)
+        n_agents, n = o.shape[0], o.shape[1]
+        n_act = int(self.pi_layout.sizes[-1])
+        has_masks = masks is not None
+        m = masks.numpy() if has_masks else np.zeros((n_agents, 1, 1), np.bool_)
+        uniforms = self.rng.random((n_agents, n), dtype=np.float32)
+        normals = (self.rng.standard_normal((n_agents, n, n_act), dtype=np.float32)
+                   if self.continuous else np.zeros((n_agents, 1, 1), np.float32))
+        actions_d = np.zeros((n_agents, n), np.int64)
+        actions_c = np.zeros((n_agents, n, n_act), np.float32)
+        log_probs = np.zeros((n_agents, n), np.float32)
+        values = np.zeros((n_agents, n), np.float32)
+        act(self.pi_flat, self.vf_flat, self.log_std, self.pi_layout.sizes, self.pi_layout.offsets,
+            self.vf_layout.sizes, self.vf_layout.offsets, o, m, has_masks, self.continuous,
+            deterministic, uniforms, normals, actions_d, actions_c, log_probs, values)
+        actions = actions_c if self.continuous else actions_d
+        return torch.from_numpy(actions), torch.from_numpy(log_probs), torch.from_numpy(values)
 
     def value(self, obs):
         return self.ref.value(obs)
@@ -276,3 +295,56 @@ class FusedAgents:
                cfg.max_grad_norm, cfg.learning_rate, ADAM_EPS,
                np.ascontiguousarray(np.asarray(active), np.bool_))
         return {}
+
+
+@njit(parallel=True, cache=True)
+def act(pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks, has_masks,
+        continuous, deterministic, uniforms, normals, actions_d, actions_c, log_probs, values):
+    """Actions, their log-probabilities and the values for obs[A, N, n_obs] of every agent: the
+    policy's sampling of ditrl.batch.ppo.Agents.act, with the random numbers given
+    (uniforms[A, N] for a discrete, normals[A, N, n_act] for a continuous action)."""
+    for a in prange(pi.shape[0]):
+        x = np.ascontiguousarray(obs[a])
+        out, _ = _forward(x, pi[a], pi_sizes, pi_offsets)
+        v, _ = _forward(x, vf[a], vf_sizes, vf_offsets)
+        n_act = out.shape[1]
+        for i in range(x.shape[0]):
+            values[a, i] = v[i, 0]
+            if continuous:
+                lp = np.float32(0.0)
+                for j in range(n_act):
+                    std = np.exp(log_std[a, j])
+                    z = np.float32(0.0) if deterministic else normals[a, i, j]
+                    actions_c[a, i, j] = out[i, j] + std * z
+                    lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
+                log_probs[a, i] = lp
+            else:
+                mx = np.float32(-3.0e38)
+                for j in range(n_act):
+                    if has_masks and not masks[a, i, j]:
+                        out[i, j] = np.float32(-1e8)
+                    mx = max(mx, out[i, j])
+                s = np.float32(0.0)
+                for j in range(n_act):
+                    s += np.exp(out[i, j] - mx)
+                lse = mx + np.log(s)
+                if deterministic:
+                    pick = 0
+                    for j in range(1, n_act):
+                        if out[i, j] > out[i, pick]:
+                            pick = j
+                else:   # inverse transform of one uniform number
+                    u = uniforms[a, i]
+                    c = np.float32(0.0)
+                    pick = n_act - 1
+                    for j in range(n_act):
+                        if has_masks and not masks[a, i, j]:
+                            continue
+                        c += np.exp(out[i, j] - lse)
+                        if u < c:
+                            pick = j
+                            break
+                    while has_masks and not masks[a, i, pick]:   # rounding left u above c
+                        pick -= 1
+                actions_d[a, i] = pick
+                log_probs[a, i] = out[i, pick] - lse
