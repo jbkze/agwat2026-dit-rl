@@ -13,7 +13,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+from numba import njit
 
+from ditrl.compiled.pyfloat import numpy_sum
 from ditrl.plan import Plan
 from ditrl.sites import inclusive_range
 
@@ -47,12 +49,22 @@ def decode(rows: np.ndarray, interval: int, first_day: int, depths: np.ndarray) 
     """Schedules (mm per day) onto the agents' decisions: on each decision day the largest
     allowed depth not above the water scheduled since the previous decision; the rest carries
     over, so the decoded schedule never uses more water than the original one."""
+    return _decode(np.ascontiguousarray(rows, np.float64), interval, first_day,
+                   np.asarray(depths, np.float64))
+
+
+@njit(cache=True)
+def _decode(rows, interval, first_day, depths):
+    """decode, compiled; the sums are numpy's (pairwise) sums of the slices."""
     out = np.zeros_like(rows)
-    for i, row in enumerate(rows):
-        carry = row[:first_day].sum()
-        for t in range(first_day, row.shape[0], interval):
-            water = carry + row[t:t + interval].sum()
-            pick = depths[depths <= water + 1e-9].max()
+    for i in range(rows.shape[0]):
+        carry = numpy_sum(rows[i, :first_day])
+        for t in range(first_day, rows.shape[1], interval):
+            water = carry + numpy_sum(rows[i, t:t + interval])
+            pick = -np.inf
+            for d in depths:
+                if d <= water + 1e-9 and d > pick:
+                    pick = d
             out[i, t] = pick
             carry = water - pick
     return out

@@ -425,18 +425,21 @@ def run_many(model: YieldModel, settings: Sequence[Settings],
     the new schedules of every run of a generation in one call; other models are called once per
     schedule. Within a generation no step reads the objective of another slot of the same
     generation (tournaments and mates come from the previous one), so evaluating the slots after
-    the generation's random draws instead of in between changes no draw and no result."""
+    the generation's random draws instead of in between changes no draw and no result.
+
+    Runs with plain `MatlabRandom` streams go through the compiled operators
+    (`ditrl.getoptis_compiled`), which give the same results; a replayed stream (a subclass)
+    goes through this Python port."""
+    if all(type(rng) is MatlabRandom for rng in rngs):
+        return _run_many_compiled(model, settings, rngs)
     runs = [_algorithm(st, rng) for st, rng in zip(settings, rngs)]
     requests = [next(r) for r in runs]
     results: list[Result | None] = [None] * len(runs)
     while any(r is None for r in results):
         open_runs = [i for i, r in enumerate(results) if r is None]
         rows = [requests[i] for i in open_runs]
-        flat = np.vstack([r for r in rows if len(r)]) if any(len(r) for r in rows) else None
-        if flat is not None and hasattr(model, "evaluate_many"):
-            yields = np.asarray(model.evaluate_many(flat), dtype=float)
-        elif flat is not None:
-            yields = np.vstack([np.asarray(model(row), dtype=float) for row in flat])
+        if any(len(r) for r in rows):
+            yields = _yields(model, np.vstack([r for r in rows if len(r)]))
         at = 0
         for i, r in zip(open_runs, rows):
             answer = yields[at:at + len(r)] if len(r) else np.zeros((0, 0))
@@ -445,6 +448,65 @@ def run_many(model: YieldModel, settings: Sequence[Settings],
                 requests[i] = runs[i].send(answer)
             except StopIteration as stop:
                 results[i] = stop.value
+    return results
+
+
+def _yields(model: YieldModel, rows: np.ndarray) -> np.ndarray:
+    """One row of yields per row of daily depths (mm)."""
+    if hasattr(model, "evaluate_many"):
+        return np.asarray(model.evaluate_many(rows), dtype=float)
+    return np.vstack([np.asarray(model(row), dtype=float) for row in rows])
+
+
+def _run_many_compiled(model: YieldModel, settings: Sequence[Settings],
+                       rngs: Sequence[MatlabRandom]) -> list[Result]:
+    """run_many with the compiled operators: the same generations, draws and model calls."""
+    from ditrl import getoptis_compiled as gc
+    pars = [gc.params(st) for st in settings]
+    gens = [rng.gen for rng in rngs]
+    count = len(settings)
+
+    # :123-190, the random initial schedules, evaluated together; the best `popsize` stay
+    initial = [gc.initial(g, p) for g, p in zip(gens, pars)]
+    yields = _yields(model, np.vstack([c / st.multi for c, st in zip(initial, settings)]))
+    res, irrs = [], []
+    at = 0
+    for c, st, p in zip(initial, settings, pars):
+        values = np.zeros(len(c))
+        gc.objectives(yields[at:at + len(c)], st.quantile, values, np.arange(len(c)))
+        at += len(c)
+        keep = np.argsort(-values, kind="stable")[:p.popsize]
+        res.append(np.zeros(max(p.endgen, 1) * p.popsize))
+        irrs.append(np.zeros((len(res[-1]), p.season)))
+        res[-1][:p.popsize] = values[keep]
+        irrs[-1][:p.popsize] = c[keep]
+    evaluations = [p.initial_size for p in pars]
+    generation = [1] * count
+    pending = [np.empty(p.popsize, np.int64) for p in pars]
+    results: list[Result | None] = [None] * count
+    while any(r is None for r in results):
+        asked = []
+        for i in range(count):
+            if results[i] is not None:
+                continue
+            n = gc.generation(gens[i], pars[i], res[i], irrs[i], generation[i], pending[i])
+            if n < 0:
+                end = generation[i] * pars[i].popsize
+                results[i] = Result(res[i][:end].copy(), irrs[i][:end].copy(), generation[i],
+                                    evaluations[i])
+                continue
+            asked.append((i, pending[i][:n].copy()))
+            evaluations[i] += n
+            generation[i] += 1
+        asked = [(i, slots) for i, slots in asked if len(slots)]
+        if not asked:
+            continue
+        yields = _yields(model, np.vstack([irrs[i][slots] / settings[i].multi
+                                           for i, slots in asked]))
+        at = 0
+        for i, slots in asked:
+            gc.objectives(yields[at:at + len(slots)], settings[i].quantile, res[i], slots)
+            at += len(slots)
     return results
 
 
