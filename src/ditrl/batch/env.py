@@ -3,12 +3,15 @@
 `BatchEnv` steps every season of a batch with one call. Each season has its own budget, budget handling, reward, penalty, training years and observation scaling, so different ablation cells and seeds share one batch, as long as they observe the same features, choose from the same actions and decide at the same interval. Observations, rewards and action masks follow `ditrl.env.IrrigationEnv` exactly; `ditrl batch check` compares the two step by step.
 
 A season that ends is started again at once from a random year of its own training years, and the step reports its final yield and water use, as a vectorized environment of stable-baselines3 does. With `auto_reset=False` a finished season stays finished, for evaluation on fixed years.
+
+The crop state of a season after k decisions depends only on its year and on the k depths applied so far, and seasons repeat such beginnings often (in training about a third of all decision intervals). `BatchEnv` therefore keeps the states it simulated in a tree: every year is a root, every applied depth leads to a child, and a decision interval that follows a known path copies the stored state instead of simulating its days again. The stored bytes are the ones the simulation wrote, so the results are the same; when the tree is full it is cleared and refills.
 """
 
 from __future__ import annotations
 
 import numpy as np
-from numba import njit, prange
+from numba import njit, prange, types
+from numba.typed import Dict
 
 from ditrl.compiled.season import StartStates, advance_season
 from ditrl.observations import FORECAST_DAYS, GROWTH_STAGES, PRECIPITATION, REFERENCE_ET
@@ -131,7 +134,7 @@ class BatchEnv:
     def __init__(self, starts: StartStates, features: list[str], interval: int, budgets,
                  constraints, rewards, years, *, depths=None, max_depth=None, penalties=None,
                  dense_weights=None, scale=None, prices: dict | None = None, seed: int = 0,
-                 auto_reset: bool = True):
+                 auto_reset: bool = True, cache_size: int = 150_000):
         if (depths is None) == (max_depth is None):
             raise ValueError("set depths (discrete) or max_depth (continuous)")
         n = len(budgets)
@@ -187,9 +190,23 @@ class BatchEnv:
         self.year = np.zeros(n, np.int64)
         self.obs = np.zeros((n, self.width), np.float32)
 
+        # the tree of simulated season beginnings: node ids below len(all_years) are the years
+        self.n_roots = len(all_years)
+        self.cache_size = int(cache_size) if cache_size > self.n_roots else 0
+        size = self.cache_size
+        self.node = np.full(n, -1, np.int64)
+        self.tree = Dict.empty(key_type=types.UniTuple(types.int64, 2), value_type=types.int64)
+        self.tree_count = np.array([self.n_roots], np.int64)
+        self.tree_state = np.zeros((size, self.batch.state.dtype.itemsize), np.uint8)
+        self.tree_flux = np.zeros((size, self.batch.water_flux.shape[2]))
+        self.tree_t_now = np.zeros(size, np.int64)
+        self.tree_finished = np.zeros(size, np.bool_)
+        self.tree_final = np.zeros((size, self.batch.final.shape[1]))
+
     # --- episodes --------------------------------------------------------------------------------
     def _start(self, idx: np.ndarray, rows: np.ndarray, budgets=None) -> None:
         StartStates.reset_rows(self.batch, idx, self.table, rows)
+        self.node[idx] = rows
         self.used[idx] = 0.0
         self.year[idx] = self.year_of_row[rows]
         if budgets is None:
@@ -272,8 +289,11 @@ class BatchEnv:
                 self.year_of_row, dst, src, self.interval, b.state, b.crop, b.weather,
                 b.in_window, b.harvest_today, b.last_day, b.t_now, b.finished, b.prof, b.soil,
                 b.field_season, b.field_fallow, b.irr, b.co2, b.evap_time_steps, b.water_storage,
-                b.water_flux, b.crop_growth, b.water_stress, b.final, b.rz_cache, b.day_of_month,
-                b.month,
+                b.water_flux, b.crop_growth, b.water_stress, b.final, b.rz_cache,
+                self.cache_size, self.n_roots, self.node, self.tree, self.tree_count,
+                self.tree_state, self.tree_flux, self.tree_t_now, self.tree_finished,
+                self.tree_final, b.state.view(np.uint8).reshape(self.n, -1), b.water_flux[:, 0],
+                b.day_of_month, b.month,
                 self.codes, self.scale_mean, self.scale_std, self.scaled, self.obs)
         return self._args
 
@@ -284,7 +304,9 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
              dst_rows, src_rows, interval, state, crop, weather, in_window, harvest_today,
              last_day, t_now, finished, prof, soil, field_season, field_fallow, irr, co2,
              evap_time_steps, water_storage, water_flux, crop_growth, water_stress, final,
-             rz_cache, day_of_month, month, codes, scale_mean, scale_std, scaled, obs,
+             rz_cache, cache_size, n_roots, node, tree, tree_count, tree_state, tree_flux,
+             tree_t_now, tree_finished, tree_final, state_bytes, flux_now, day_of_month, month,
+             codes, scale_mean, scale_std, scaled, obs,
              reward, done, ended_year, ended_yield, ended_irrigation, ended_dead):
     """BatchEnv.step for the proposed depths (mm), compiled: budget handling, the days of the
     decision interval, rewards, the restart of finished seasons (random numbers from `rng` in the
@@ -297,6 +319,12 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
             return True
     active = ~finished
     rejected = np.zeros(n, np.bool_)
+    if cache_size > 0 and tree_count[0] >= cache_size:   # the tree is full: start it again
+        tree.clear()
+        tree_count[0] = n_roots
+        node[:] = -1
+    bits = np.empty(1)
+    bits_int = bits.view(np.int64)
     for b in range(n):
         remaining = budget[b] - used[b]
         infeasible = proposed[b] > remaining + BUDGET_TOLERANCE_MM
@@ -306,10 +334,39 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
         if not active[b]:
             applied = 0.0
         used[b] += applied
-        advance_season(b, state, crop, weather, in_window, harvest_today, last_day, t_now,
-                       finished, applied, interval, prof, soil, field_season, field_fallow, irr,
-                       co2, evap_time_steps, False, water_storage, water_flux, crop_growth,
-                       water_stress, final, rz_cache)
+        cached = cache_size > 0 and active[b] and node[b] >= 0
+        child = -1
+        key = (node[b], np.int64(0))
+        if cached:
+            bits[0] = applied
+            key = (node[b], bits_int[0])
+            if key in tree:
+                child = tree[key]
+        if child >= 0:   # a known beginning: copy the state the simulation left
+            state_bytes[b, :] = tree_state[child, :]
+            flux_now[b, :] = tree_flux[child, :]
+            t_now[b] = tree_t_now[child]
+            finished[b] = tree_finished[child]
+            final[b, :] = tree_final[child, :]
+            node[b] = child
+        else:
+            advance_season(b, state, crop, weather, in_window, harvest_today, last_day, t_now,
+                           finished, applied, interval, prof, soil, field_season, field_fallow,
+                           irr, co2, evap_time_steps, False, water_storage, water_flux,
+                           crop_growth, water_stress, final, rz_cache)
+            if cached:
+                new = tree_count[0]
+                if new < cache_size:
+                    tree_state[new, :] = state_bytes[b, :]
+                    tree_flux[new, :] = flux_now[b, :]
+                    tree_t_now[new] = t_now[b]
+                    tree_finished[new] = finished[b]
+                    tree_final[new, :] = final[b, :]
+                    tree[key] = new
+                    tree_count[0] = new + 1
+                    node[b] = new
+                else:
+                    node[b] = -1
     crop_price, water_price, fixed = prices[0], prices[1], prices[2]
     n_done = 0
     for b in range(n):
@@ -342,12 +399,12 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
             b = idx[k]
             for a in range(len(dst_rows)):
                 dst_rows[a][b, :] = src_rows[a][rows[k], :]
+            node[b] = rows[k]
             used[b] = 0.0
             year[b] = year_of_row[rows[k]]
         for k in range(n_done):
             b = idx[k]
             budget[b] = budget_pool[b, rng.integers(0, budget_pool_size[b])]
-    flux_now = water_flux[:, 0]
     for b in range(n):
         if finished[b]:   # finished and not restarted: never used
             obs[b, :] = 0.0

@@ -67,7 +67,7 @@ class Outcome:
 
 
 def _env(starts, group: Group, jobs: list[AgentJob], per_agent: int, years_of, *,
-         scale=None, seed=0, auto_reset=True) -> BatchEnv:
+         scale=None, seed=0, auto_reset=True, cache_size=150_000) -> BatchEnv:
     rep = lambda values: [v for v in values for _ in range(per_agent)]   # noqa: E731
     return BatchEnv(starts, group.features, group.interval, rep([j.budgets for j in jobs]),
                     rep([j.constraint for j in jobs]), rep([j.reward for j in jobs]),
@@ -75,7 +75,7 @@ def _env(starts, group: Group, jobs: list[AgentJob], per_agent: int, years_of, *
                     max_depth=group.max_depth, penalties=rep([j.penalty for j in jobs]),
                     dense_weights=rep([j.dense_weight for j in jobs]),
                     scale=None if scale is None else rep(scale), prices=group.prices, seed=seed,
-                    auto_reset=auto_reset)
+                    auto_reset=auto_reset, cache_size=cache_size)
 
 
 def _random_actions(env: BatchEnv, rng: np.random.Generator):
@@ -97,7 +97,8 @@ def observation_scales(starts, group: Group, jobs: list[AgentJob], seed: int) ->
     if not chosen:
         return scales
     per = max(j.normalize_seasons for j in chosen)
-    env = _env(starts, group, chosen, per, lambda j: j.train_years, seed=seed, auto_reset=False)
+    env = _env(starts, group, chosen, per, lambda j: j.train_years, seed=seed, auto_reset=False,
+               cache_size=0)
     env.reset()
     rng = np.random.default_rng(seed)
     rows = [[] for _ in chosen]
@@ -125,7 +126,7 @@ class Evaluation:
         self.years = [y for c in padded for y, _ in c]
         self.budgets = [b for c in padded for _, b in c]
         self.env = _env(starts, group, jobs, self.per, lambda j: getattr(j, f"{split}_years"),
-                        scale=scales, auto_reset=False)
+                        scale=scales, auto_reset=False, cache_size=20_000)
 
     def __call__(self, agents: Agents) -> list[list[dict]]:
         return _evaluate(self.env, agents, self.lengths, self.per, self.years, self.budgets)
