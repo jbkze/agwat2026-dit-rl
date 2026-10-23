@@ -11,10 +11,10 @@ bit for bit.
 import numpy as np
 from aquacrop.entities.soilProfile import SoilProfileNT, SoilProfileNT_spec
 from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
-from aquacrop.solution.water_stress import water_stress
 from numba import b1, f8, i8, njit, types
 
 from ditrl.compiled.pyfloat import c_pow, round_digits  # CPython's round and ** (see pyfloat)
+from ditrl.compiled.water_stress import water_stress_sto_lin
 
 # The fork's soil profile as numba sees it: a named tuple of contiguous arrays.
 PROFILE_TUPLE = types.NamedTuple(
@@ -37,6 +37,15 @@ def aeration_stress(aer_days, lag_aer, th_rz_act, th_rz_s, th_rz_aer):
         ksa_aer = 1.0
         aer_days = 0
     return ksa_aer, aer_days
+
+
+@njit(cache=True, error_model="numpy")
+def _root_fraction(dzsum, dz, rootdepth):
+    """Fraction of a compartment (bottom depth `dzsum`, thickness `dz`) inside the root zone, for
+    a compartment the root zone reaches."""
+    if dzsum > rootdepth:
+        return 1 - ((dzsum - rootdepth) / dz)
+    return 1.0
 
 
 SIGNATURE = (
@@ -159,53 +168,49 @@ def transpiration(
         else:
             water_root_depletion = dr_zt
             taw = taw_zt
-        _, _, _, _, ksw_sto_lin = water_stress(
-            p_up, p_lo, et_adj, beta_crop, fshape_w, t_early_sen, water_root_depletion, taw, et0,
-            True)
+        ksw_sto_lin = water_stress_sto_lin(p_up, p_lo, et_adj, water_root_depletion, taw, et0)
         ksa_aer, aer_days = aeration_stress(aer_days, lag_aer, th_rz_act, th_rz_s, th_rz_aer)
         ks = min(ksw_sto_lin, ksa_aer)
         if irr_method != 4:
             tr_pot = tr_pot * ks
 
-        # Fraction of each compartment covered by the root zone
+        # Compartments covered by the root zone. The fork first stores the root fraction and the
+        # maximum sink term of each compartment in two arrays. The port computes both where they
+        # are used, with the same operations, and needs no arrays.
         rootdepth = round_digits(max(z_root, zmin), 2)
-        comp_sto = min(np.sum(prof.dzsum < rootdepth) + 1, n_comp)
-        root_fact = np.zeros(n_comp)
-        for ii in range(comp_sto):
-            if prof.dzsum[ii] > rootdepth:
-                root_fact[ii] = 1 - ((prof.dzsum[ii] - rootdepth) / prof.dz[ii])
-            else:
-                root_fact[ii] = 1
-
-        # Maximum sink term per compartment
-        sx_comp = np.zeros(n_comp)
-        if irr_method == 4:
-            for ii in range(comp_sto):
-                sx_comp[ii] = (sx_top + sx_bot) / 2
-        else:
-            sx_comp_bot = sx_top
-            for ii in range(comp_sto):
-                sx_comp_top = sx_comp_bot
-                if prof.dzsum[ii] <= rootdepth:
-                    sx_comp_bot = sx_bot * r_cor + (
-                        (sx_top - sx_bot * r_cor)
-                        * ((rootdepth - prof.dzsum[ii]) / rootdepth)
-                    )
-                else:
-                    sx_comp_bot = sx_bot * r_cor
-                sx_comp[ii] = (sx_comp_top + sx_comp_bot) / 2
+        comp_sto = 1
+        for ii in range(prof.dzsum.shape[0]):  # np.sum(dzsum < rootdepth) + 1
+            if prof.dzsum[ii] < rootdepth:
+                comp_sto += 1
+        comp_sto = min(comp_sto, n_comp)
 
         # Extract water, compartment by compartment
         to_extract = tr_pot
         comp = -1
         tr_act = 0.0
         p_up_sto = 0.0
+        if et_adj == 1:  # the same in every compartment
+            p_up_sto = p_up[1] + (0.04 * (5 - et0)) * (np.log10(10 - 9 * p_up[1]))
+        sx_comp_bot = sx_top
         while (to_extract > 0) and (comp < comp_sto - 1):
             comp = comp + 1
-            th_taw = prof.th_fc[comp] - prof.th_wp[comp]
-            if et_adj == 1:
-                p_up_sto = p_up[1] + (0.04 * (5 - et0)) * (np.log10(10 - 9 * p_up[1]))
+            # maximum sink term of the compartment
+            if irr_method == 4:
+                sx_comp = (sx_top + sx_bot) / 2
             else:
+                sx_comp_top = sx_comp_bot
+                if prof.dzsum[comp] <= rootdepth:
+                    sx_comp_bot = sx_bot * r_cor + (
+                        (sx_top - sx_bot * r_cor)
+                        * ((rootdepth - prof.dzsum[comp]) / rootdepth)
+                    )
+                else:
+                    sx_comp_bot = sx_bot * r_cor
+                sx_comp = (sx_comp_top + sx_comp_bot) / 2
+            root_fact = _root_fraction(prof.dzsum[comp], prof.dz[comp], rootdepth)
+
+            th_taw = prof.th_fc[comp] - prof.th_wp[comp]
+            if et_adj != 1:
                 raise ValueError("ETadj other than 1 is undefined in the fork's transpiration")
             th_crit = prof.th_fc[comp] - (th_taw * p_up_sto)
 
@@ -254,12 +259,12 @@ def transpiration(
 
             th_to_extract = (to_extract / 1000) / prof.dz[comp]
             if irr_method == 4:
-                sink = aer_comp * sx_comp[comp] * root_fact[comp]
+                sink = aer_comp * sx_comp * root_fact
             else:
                 if ks_comp == aer_comp:
-                    sink = ks_comp * sx_comp[comp] * root_fact[comp]
+                    sink = ks_comp * sx_comp * root_fact
                 else:
-                    sink = min(ks_comp, aer_comp) * sx_comp[comp] * root_fact[comp]
+                    sink = min(ks_comp, aer_comp) * sx_comp * root_fact
             if th_to_extract < sink:
                 sink = th_to_extract
             # not below air dry
@@ -288,7 +293,8 @@ def transpiration(
                             (net_irr_smt / 100) * (prof.th_fc[ii] - prof.th_wp[ii])
                         )
                         prelayer = layeri
-                    d_wc = root_fact[ii] * (th_crit - th[ii]) * 1000 * prof.dz[ii]
+                    root_fact = _root_fraction(prof.dzsum[ii], prof.dz[ii], rootdepth)
+                    d_wc = root_fact * (th_crit - th[ii]) * 1000 * prof.dz[ii]
                     th[ii] = th[ii] + (d_wc / (1000 * prof.dz[ii]))
                     irr_net = irr_net + d_wc
             irr_net_cum = irr_net_cum + irr_net
