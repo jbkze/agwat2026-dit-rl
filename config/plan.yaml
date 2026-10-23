@@ -233,6 +233,42 @@ getoptis_oracle:
   # (about 1 kB each); a schedule continues from the state after its longest known first decisions
   state_cache: 200000
 
+# --- CMA-ES oracle ---------------------------------------------------------------------------------
+#   ditrl cma oracle [--workers N] [--limit N] [--shard I/N]   writes runs/cma/cases.jsonl
+# The best schedule of every year with the year's weather known, found by pycma's BIPOP-CMA-ES
+# (src/ditrl/cma_oracle.py) on the compiled crop model, for the contexts, budget shares and action
+# spaces of the training ablation. One run searches `cma.events_per_max * ceil(budget /
+# cma.event_mm)` events, each a day in the first `season_days` and a depth up to `cma.event_mm`; a
+# schedule above the budget is scaled down to it before it is simulated, so every simulated schedule
+# keeps the budget. A run stops after `cma.evaluations` simulations (plus at most one population).
+# The action spaces with an interval decode the schedule onto the agents' decisions as in
+# getoptis_oracle; `max_depth` instead of `depths` is the continuous action 0..max_depth.
+# Each case gets rounds of `runs.round` runs until the best value has risen by at most
+# `runs.converged_within` t/ha in the last round, at most `runs.max` runs.
+cma_oracle:
+  contexts:
+    tunis:        {site: tunis, years: [1979, 2001]}
+    tunis_rain:   {site: tunis, rain: true, years: [1979, 2001]}
+    nebraska:     {site: nebraska, years: [1995, 2094]}
+    nebraska_dry: {site: nebraska, rain: false, years: [1995, 2094]}
+  # median water of the plan's full_irrigation rule over these years (nebraska_dry 2026-10-24)
+  demand_mm: {tunis: 952, tunis_rain: 897, nebraska: 438, nebraska_dry: 666}
+  demand_shares: [0.15, 0.3, 0.5, 0.8]
+  fixed_budgets: none
+  season_days: {tunis: 134, tunis_rain: 134, nebraska: 150, nebraska_dry: 150}
+  actions:
+    continuous: {}
+    agents:            {interval: 5, first_day: 1, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]}
+    agents_1d:         {interval: 1, first_day: 1, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]}
+    agents_3d:         {interval: 3, first_day: 1, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]}
+    agents_7d:         {interval: 7, first_day: 1, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]}
+    agents_continuous: {interval: 5, first_day: 1, max_depth: 34}
+  cma: {event_mm: 50, events_per_max: 2, sigma0: 0.3, restarts: 9, evaluations: 20000,
+        batch_rows: 1024}   # batch_rows: schedules per simulation call, keeps the state cache small
+  max_irr: 1000
+  runs: {round: 5, max: 50, converged_within: 0.02}
+  state_cache: 200000
+
 # --- Speed of the crop model -----------------------------------------------------------------------
 #   ditrl [--runs DIR] speed [--with-golden]   seasons per second, the fork against the compiled
 #                                              daily step; writes DIR/speed/speed.json

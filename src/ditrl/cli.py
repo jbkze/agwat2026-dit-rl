@@ -11,6 +11,7 @@
     ditrl batch   check | run <selection>      DRL training in batches of agents (ditrl.batch)
     ditrl batch   regress record | compare     reference trainings of the batched trainer
     ditrl getoptis oracle [--workers N]        GET-OPTIS oracle of every year and budget
+    ditrl cma     oracle [--workers N]         CMA-ES oracle of every year, budget, action space
 
 A selection is any mix of stages ("stage1") and experiment names from config/plan.yaml.
 `--runs` sets the folder of the raw job results (default runs/); the runs of several machines
@@ -131,6 +132,13 @@ def cmd_getoptis(args) -> None:
     raise SystemExit(0 if left == 0 or args.limit else 3)
 
 
+def cmd_cma(args) -> None:
+    from ditrl import getoptis_oracle
+    left = getoptis_oracle.run(Plan.load(args.plan), args.runs / "cma", args.workers,
+                               args.limit, args.shard, section="cma_oracle")
+    raise SystemExit(0 if left == 0 or args.limit else 3)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ditrl", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -187,6 +195,13 @@ def main() -> None:
     getoptis.add_argument("--shard", type=_shard_arg, metavar="I/N",
                           help="only part I of N contiguous parts of the cases")
     getoptis.set_defaults(func=cmd_getoptis)
+    cma = commands.add_parser("cma", help="CMA-ES oracle of every year, budget and action space")
+    cma.add_argument("action", choices=["oracle"])
+    cma.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 1) - 1))
+    cma.add_argument("--limit", type=int, help="only the first N open cases (smoke test)")
+    cma.add_argument("--shard", type=_shard_arg, metavar="I/N",
+                     help="only part I of N contiguous parts of the cases")
+    cma.set_defaults(func=cmd_cma)
 
     args = parser.parse_args()
     args.func(args)
