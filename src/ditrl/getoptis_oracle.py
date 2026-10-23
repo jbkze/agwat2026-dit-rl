@@ -74,11 +74,11 @@ class DecodedYields:
     """A yield model that evaluates schedules after `decode`, through the compiled model's
     `evaluate_decisions` with a cache of season states of its own."""
 
-    def __init__(self, model, interval: int, first_day: int, depths):
+    def __init__(self, model, interval: int, first_day: int, depths, cache_size: int):
         from ditrl.getoptis import StateCache
         self.model, self.interval, self.first_day = model, interval, first_day
         self.depths = np.asarray(depths, float)
-        self.cache = StateCache()
+        self.cache = StateCache(cache_size)
 
     def evaluate_many(self, rows: np.ndarray) -> np.ndarray:
         decoded = decode(rows, self.interval, self.first_day, self.depths)
@@ -113,7 +113,8 @@ def solve(plan: Plan, case: dict, seed: int) -> dict:
     model = _model(plan, case["context"], case["year"])
     action = cfg["actions"][case["actions"]]
     if action:
-        model = DecodedYields(model, action["interval"], action["first_day"], action["depths"])
+        model = DecodedYields(model, action["interval"], action["first_day"], action["depths"],
+                              cfg["state_cache"])
     st = replace(Settings(), watervol_mm=case["budget_mm"],
                  season=cfg["season_days"][case["context"]], **cfg["settings"])
     rule = cfg["runs"]

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+from numba import njit
 
 YieldModel = Callable[[np.ndarray], np.ndarray]
 """Daily irrigation depths in mm for the season -> one yield per simulated year."""
@@ -757,38 +758,23 @@ class CompiledYields:
         n_years = len(self.years)
         m = n * n_years
         batch, raw = self._start(n, np.full(n, first_day))
-        keys = [(y, first_day, interval, decisions[i].tobytes())
-                for i in range(n) for y in range(n_years)]
-        start = np.zeros(m, np.int64)   # decisions already behind the stored state
-        slots = np.full(m, -1)
-        for r, (y, f, iv, key) in enumerate(keys):
-            for j in range(n_decisions, 0, -1):
-                slot = cache.find((y, f, iv, key[:8 * j]))
-                if slot >= 0:
-                    start[r], slots[r] = j, slot
-                    break
-        rows = np.arange(m)
-        waiting = rows[start > 0]
-        found = cache.states.take(slots[waiting]) if len(waiting) else None  # copies: storing
-        at = np.full(m, -1)                                                   # may evict them
-        at[waiting] = np.arange(len(waiting))
-        batch.finished[waiting] = True   # until their own decision comes up
+        cache.prepare((tuple(self.years), first_day, interval), raw.shape[1],
+                      batch.final.shape[1], m * n_decisions)
+        start = np.empty(m, np.int64)   # decisions already behind the stored state
+        node = np.empty(m, np.int64)    # the cache's node of the decisions so far
+        _find(cache.children, n_years, decisions, start, node)
+        batch.finished[:m] |= start > 0   # until their own decision comes up
         depth = np.zeros(len(batch.state))
         for j in range(n_decisions + 1):
-            joining = rows[start == j]
-            if j > 0 and len(joining):
-                found.take(at[joining]).put(batch, raw, joining)
+            _load(j, start, node, n_years, cache.state, cache.t_now, cache.finished,
+                  cache.final, raw, batch.t_now, batch.finished, batch.final)
             if j == n_decisions:
                 break
             depth[:m] = np.repeat(decisions[:, j], n_years)
             batch.advance(depth, interval)
-            new = {}
-            for r in rows[start <= j]:
-                key = (*keys[r][:3], keys[r][3][:8 * (j + 1)])
-                if key not in new and not cache.has(key):
-                    new[key] = r
-            if new:
-                cache.store(list(new), SeasonStates.of(batch, raw, np.fromiter(new.values(), int)))
+            _store(j, start, node, n_years, decisions, cache.children, cache.count, cache.state,
+                   cache.t_now, cache.finished, cache.final, raw, batch.t_now, batch.finished,
+                   batch.final)
         batch.advance(np.zeros(len(batch.state)), _REST_OF_SEASON)
         return batch.final[:m, 0].reshape(n, n_years).copy()
 
@@ -835,42 +821,88 @@ class SeasonStates:
 
 
 class StateCache:
-    """Season states by key, the `size` most recently used ones (CompiledYields.evaluate_decisions)."""
+    """Season states by the decisions that led to them (CompiledYields.evaluate_decisions), as a
+    tree: node `years + k` holds state k and is reached from its parent node by one decision; the
+    nodes 0 .. years - 1 are the seasons' starts. It holds at most `size` states and starts empty
+    again when a call might need more room than is left."""
 
-    def __init__(self, size: int = 100_000) -> None:
-        from collections import OrderedDict
+    def __init__(self, size: int) -> None:
         self.size = size
-        self.slots: OrderedDict = OrderedDict()
-        self.states: SeasonStates | None = None
+        self.setup = None
+        self.children = None
+        self.count = np.zeros(1, np.int64)   # states held
 
-    def find(self, key) -> int:
-        slot = self.slots.get(key, -1)
-        if slot >= 0:
-            self.slots.move_to_end(key)
-        return slot
+    def prepare(self, setup: tuple, state_bytes: int, final_columns: int, needed: int) -> None:
+        """Empty the cache if it is full or belongs to other years or decision days."""
+        from numba import typed, types
+        if needed > self.size:
+            raise ValueError(f"one call may add {needed} states, the cache holds {self.size}")
+        if setup != self.setup or self.count[0] + needed > self.size:
+            if setup != self.setup:
+                self.setup = setup
+                self.state = np.empty((self.size, state_bytes), np.uint8)
+                self.t_now = np.empty(self.size, np.int64)
+                self.finished = np.empty(self.size, np.bool_)
+                self.final = np.empty((self.size, final_columns))
+            self.children = typed.Dict.empty(types.UniTuple(types.float64, 2), types.int64)
+            self.count[0] = 0
 
-    def has(self, key) -> bool:
-        return key in self.slots
 
-    def store(self, keys: list, states: SeasonStates) -> None:
-        if self.states is None:
-            self.states = SeasonStates(
-                np.empty((self.size, states.state.shape[1]), np.uint8),
-                np.empty(self.size, states.t_now.dtype), np.empty(self.size, bool),
-                np.empty((self.size, states.final.shape[1])))
-        slots = []
-        for key in keys:   # keys that are not stored yet
-            if len(self.slots) < self.size:
-                slot = len(self.slots)
-            else:
-                _, slot = self.slots.popitem(last=False)
-            self.slots[key] = slot
-            slots.append(slot)
-        slots = np.asarray(slots)
-        self.states.state[slots] = states.state
-        self.states.t_now[slots] = states.t_now
-        self.states.finished[slots] = states.finished
-        self.states.final[slots] = states.final
+@njit(cache=True)
+def _find(children, n_years, decisions, start, node):
+    """For season r = i * years + y: the deepest node along decisions[i] from the start of year y,
+    and its depth (the number of decisions behind its state)."""
+    for i in range(decisions.shape[0]):
+        for y in range(n_years):
+            r = i * n_years + y
+            at = y
+            depth = 0
+            for j in range(decisions.shape[1]):
+                key = (float(at), decisions[i, j])
+                if key not in children:
+                    break
+                at = children[key]
+                depth = j + 1
+            start[r] = depth
+            node[r] = at
+
+
+@njit(cache=True)
+def _load(j, start, node, n_years, c_state, c_t_now, c_finished, c_final, raw, t_now, finished,
+          final):
+    """The stored states of the seasons that continue from decision j > 0 into their rows."""
+    if j == 0:
+        return
+    for r in range(start.shape[0]):
+        if start[r] == j:
+            k = node[r] - n_years
+            raw[r] = c_state[k]
+            t_now[r] = c_t_now[k]
+            finished[r] = c_finished[k]
+            final[r] = c_final[k]
+
+
+@njit(cache=True)
+def _store(j, start, node, n_years, decisions, children, count, c_state, c_t_now, c_finished,
+           c_final, raw, t_now, finished, final):
+    """After decision j: the node of every running season moves on by its decision, and a new
+    node stores the season's state."""
+    for r in range(start.shape[0]):
+        if start[r] > j:
+            continue
+        key = (float(node[r]), decisions[r // n_years, j])
+        if key in children:
+            child = children[key]
+        else:
+            k = count[0]
+            count[0] = k + 1
+            child = n_years + k
+            children[key] = child
+            c_state[k] = raw[r]
+            c_t_now[k] = t_now[r]
+            c_finished[k] = finished[r]
+            c_final[k] = final[r]
+        node[r] = child
 
 
 def _run_chunk(model_kwargs: dict, settings: list[Settings], seeds: list[int]) -> list[Result]:

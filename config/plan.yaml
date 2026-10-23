@@ -229,6 +229,9 @@ getoptis_oracle:
   settings: {popsize: 100, endgen: 200, stagnation: 20}
   max_irr: 1000
   runs: {round: 10, max: 100, converged_within: 0.02}
+  # season states kept per case for the agents' action space, by the decisions that led to them
+  # (about 1 kB each); a schedule continues from the state after its longest known first decisions
+  state_cache: 200000
 
 # --- Speed of the crop model -----------------------------------------------------------------------
 #   ditrl [--runs DIR] speed [--with-golden]   seasons per second, the fork against the compiled
