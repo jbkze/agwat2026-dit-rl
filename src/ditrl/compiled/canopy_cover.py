@@ -324,7 +324,10 @@ def canopy_cover(
 
         # canopy cover adjusted for micro-advective effects
         cc_adj = (1.72 * cc) - c_pow(cc, 2.0) + (0.3 * c_pow(cc, 3.0))
-        cc_adj_ns = (1.72 * cc_ns) - c_pow(cc_ns, 2.0) + (0.3 * c_pow(cc_ns, 3.0))
+        if cc_ns == cc and cc != 0.0:  # the same bits (a zero may carry either sign)
+            cc_adj_ns = cc_adj
+        else:
+            cc_adj_ns = (1.72 * cc_ns) - c_pow(cc_ns, 2.0) + (0.3 * c_pow(cc_ns, 3.0))
     else:
         cc = 0.0
         cc_adj = 0.0
