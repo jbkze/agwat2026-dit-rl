@@ -44,6 +44,40 @@ def evap_layer_water_content(th, evap_z, dz, dzsum, th_s, th_fc, th_wp, th_dry):
     return w_sat, w_fc, w_wp, w_dry, w_act
 
 
+@njit(cache=True, inline="always")
+def _evap_layer(th, evap_z, dz, dzsum, th_s, th_fc, th_wp, th_dry, n_full,
+                w_sat_full, w_fc_full, w_wp_full, w_dry_full, w_act_full):
+    """evap_layer_water_content, from the sums over the first `n_full` compartments, which lie
+    above `evap_z` and so enter with the factor 1. Returns the count and the sums advanced to
+    `evap_z`, then the five water storages.
+
+    The sums run over the compartments in the order of evap_layer_water_content and the last,
+    partly filled compartment is added last, so the results are the same bits. `dzsum` grows with
+    depth, so the compartments above `evap_z` are the first ones, and a deeper `evap_z` only adds
+    compartments to the sums."""
+    while n_full < dzsum.shape[0] and dzsum[n_full] < evap_z:
+        w_act_full += 1.0 * 1000 * th[n_full] * dz[n_full]
+        w_sat_full += 1.0 * 1000 * th_s[n_full] * dz[n_full]
+        w_fc_full += 1.0 * 1000 * th_fc[n_full] * dz[n_full]
+        w_wp_full += 1.0 * 1000 * th_wp[n_full] * dz[n_full]
+        w_dry_full += 1.0 * 1000 * th_dry[n_full] * dz[n_full]
+        n_full += 1
+    ii = n_full
+    if dzsum[ii] > evap_z:
+        factor = 1 - ((dzsum[ii] - evap_z) / dz[ii])
+    else:
+        factor = 1.0
+    w_act = w_act_full + factor * 1000 * th[ii] * dz[ii]
+    w_sat = w_sat_full + factor * 1000 * th_s[ii] * dz[ii]
+    w_fc = w_fc_full + factor * 1000 * th_fc[ii] * dz[ii]
+    w_wp = w_wp_full + factor * 1000 * th_wp[ii] * dz[ii]
+    w_dry = w_dry_full + factor * 1000 * th_dry[ii] * dz[ii]
+    if w_act < 0:
+        w_act = 0.0
+    return (n_full, w_sat_full, w_fc_full, w_wp_full, w_dry_full, w_act_full,
+            w_sat, w_fc, w_wp, w_dry, w_act)
+
+
 # Argument types in the order of the fork's function, with the profile replaced by six arrays.
 SIGNATURE = (
     i8, i8, i8,                                          # clock: evap time steps, off season, counter
@@ -205,13 +239,25 @@ def soil_evaporation(
             if w_stage2 < 0:
                 w_stage2 = 0.0
 
-    # Stage 2 evaporation in sub-daily steps, with an evaporation layer that may deepen
+    # Stage 2 evaporation in sub-daily steps, with an evaporation layer that may deepen. The
+    # layer only deepens here, so its sums over full compartments carry over (see _evap_layer).
     if to_extract > 0:
         stage2 = 1.0
         edt = to_extract / evap_time_steps
+        exp_fevap = np.exp(fevap) - 1  # the same in every sub-step
+        n_full = 0
+        w_sat_full = 0.0
+        w_fc_full = 0.0
+        w_wp_full = 0.0
+        w_dry_full = 0.0
         for _ in range(evap_time_steps):
-            w_sat, w_fc, w_wp, w_dry, w_act = evap_layer_water_content(
-                th, evap_z, dz, dzsum, th_s, th_fc, th_wp, th_dry)
+            w_act_full = 0.0  # th changed in the previous sub-step
+            for ii in range(n_full):
+                w_act_full += 1.0 * 1000 * th[ii] * dz[ii]
+            (n_full, w_sat_full, w_fc_full, w_wp_full, w_dry_full, w_act_full,
+             w_sat, w_fc, w_wp, w_dry, w_act) = _evap_layer(
+                th, evap_z, dz, dzsum, th_s, th_fc, th_wp, th_dry, n_full,
+                w_sat_full, w_fc_full, w_wp_full, w_dry_full, w_act_full)
             w_upper = w_stage2 * (w_sat - (w_fc - rew)) + (w_fc - rew)
             w_lower = w_dry
             w_rel = (w_act - w_lower) / (w_upper - w_lower)
@@ -219,22 +265,21 @@ def soil_evaporation(
                 w_check = fwrel_exp * ((evap_z_max - evap_z) / (evap_z_max - evap_z_min))
                 while (w_rel < w_check) and (evap_z < evap_z_max):
                     evap_z = evap_z + 0.001  # deepen by 1 mm
-                    w_sat, w_fc, w_wp, w_dry, w_act = evap_layer_water_content(
-                        th, evap_z, dz, dzsum, th_s, th_fc, th_wp, th_dry)
+                    (n_full, w_sat_full, w_fc_full, w_wp_full, w_dry_full, w_act_full,
+                     w_sat, w_fc, w_wp, w_dry, w_act) = _evap_layer(
+                        th, evap_z, dz, dzsum, th_s, th_fc, th_wp, th_dry, n_full,
+                        w_sat_full, w_fc_full, w_wp_full, w_dry_full, w_act_full)
                     w_upper = w_stage2 * (w_sat - (w_fc - rew)) + (w_fc - rew)
                     w_lower = w_dry
                     w_rel = (w_act - w_lower) / (w_upper - w_lower)
                     w_check = fwrel_exp * ((evap_z_max - evap_z) / (evap_z_max - evap_z_min))
 
-            kr = (np.exp(fevap * w_rel) - 1) / (np.exp(fevap) - 1)
+            kr = (np.exp(fevap * w_rel) - 1) / exp_fevap
             if kr > 1:
                 kr = 1.0
             to_extract_stg2 = kr * edt
 
-            comp_sto = 1
-            for ii in range(dzsum.shape[0]):
-                if dzsum[ii] < evap_z:
-                    comp_sto += 1
+            comp_sto = n_full + 1  # compartments with dzsum < evap_z, plus one
             comp = -1
             while (to_extract_stg2 > 0) and (comp < comp_sto):
                 comp = comp + 1
