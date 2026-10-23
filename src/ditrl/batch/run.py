@@ -1,15 +1,19 @@
 """DRL jobs of the plan, trained in groups with the batched trainer.
 
-    ditrl --runs runs/batch batch run <selection> [--max-agents N] [--envs-per-agent E]
+    ditrl --runs runs/batch batch run <selection> [--max-agents N] [--envs-per-agent E] [--workers W]
 
 The DRL jobs of the selection are grouped by what the agents of a group must share (site, features, actions, decision interval, PPO settings, stopping rule, evaluation interval), every group is trained by ditrl.batch.train, and every job gets the same files as a job of `ditrl run`, so `ditrl export` and the reports read them unchanged. Its weights are in model.npz instead of model.zip. Finished jobs are skipped; a group is trained again only for its unfinished jobs.
+
+With `--workers W`, W processes train the groups side by side, each on one thread. Processes scale better than threads (on the laptop 43,500 against 25,000 agent steps per second). The groups do not depend on W, so the results do not either: an agent's random numbers depend on the group it is trained in, which only `--max-agents` and the plan decide.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
 
@@ -88,42 +92,81 @@ def _write(job: Job, outcome, store: Store, group: Group, envs: int, seconds: fl
     write_json(out / RESULT, result)
 
 
-def run(plan: Plan, store: Store, selection: list[str], max_agents: int, envs: int) -> int:
-    """Train the unfinished DRL jobs of the selection in groups; returns the number of groups."""
-    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, force=True)
-    store.manifests.mkdir(parents=True, exist_ok=True)
-    info = manifest(selection, None, 0)
-    info["trainer"] = {"kind": "batch", "max_agents": max_agents, "envs_per_agent": envs}
-    write_json(store.manifests / f"{info['started'].replace(':', '')}_{info['host']}_batch.json",
-               info)
+def _chunks(plan: Plan, store: Store, selection: list[str], max_agents: int) -> list[list[Job]]:
+    """The unfinished DRL jobs of the selection, in groups of at most max_agents."""
     jobs = [j for j in plan.jobs(selection) if j.kind == "drl" and not store.done(j)]
     groups: dict[str, list[Job]] = {}
     for job in jobs:
         groups.setdefault(group_key(job), []).append(job)
     log.info("%d unfinished DRL jobs in %d groups", len(jobs), len(groups))
-    starts: dict[str, StartStates] = {}
-    count = 0
-    for members in groups.values():
-        for lo in range(0, len(members), max_agents):
-            chunk = members[lo:lo + max_agents]
-            first = chunk[0]
-            cfg = first.config
-            group = Group(features=resolve(cfg.get("observation", "DRL1")),
-                          interval=cfg["interval"], ppo=ppo_config(cfg),
-                          training=cfg["training"], eval_every=cfg["eval_every"],
-                          envs_per_agent=envs, depths=cfg.get("depths"),
-                          max_depth=cfg.get("max_depth"), prices=plan.prices)
-            site = plan.sites[first.site]
-            starts.setdefault(site.name, StartStates(site))
-            log.info("group %d: %d agents (%s, first job %s)", count + 1, len(chunk),
-                     first.experiment, first.id)
-            t0 = time.perf_counter()
-            holder = {}
-            outcomes = train_group(starts[site.name], group, [agent_job(j, plan) for j in chunk],
-                                   seed=first.seed, log=log.info, keep=holder)
-            seconds = (time.perf_counter() - t0) / len(chunk)
-            for i, (job, outcome) in enumerate(zip(chunk, outcomes)):
-                _write(job, outcome, store, group, envs, seconds, info["commit"],
-                       holder["agents"], i)
-            count += 1
-    return count
+    return [members[lo:lo + max_agents] for members in groups.values()
+            for lo in range(0, len(members), max_agents)]
+
+
+_STARTS: dict[str, StartStates] = {}   # per process: the season starts of each site
+
+
+def train_chunk(plan: Plan, store: Store, chunk: list[Job], envs: int, commit: str,
+                number: int) -> int:
+    """Train one group of jobs and write their files; returns the number of jobs."""
+    first = chunk[0]
+    cfg = first.config
+    group = Group(features=resolve(cfg.get("observation", "DRL1")), interval=cfg["interval"],
+                  ppo=ppo_config(cfg), training=cfg["training"], eval_every=cfg["eval_every"],
+                  envs_per_agent=envs, depths=cfg.get("depths"), max_depth=cfg.get("max_depth"),
+                  prices=plan.prices)
+    site = plan.sites[first.site]
+    starts = _STARTS.setdefault(site.name, StartStates(site))
+    log.info("group %d: %d agents (%s, first job %s)", number, len(chunk), first.experiment,
+             first.id)
+    t0 = time.perf_counter()
+    holder = {}
+    outcomes = train_group(starts, group, [agent_job(j, plan) for j in chunk], seed=first.seed,
+                           log=log.info, keep=holder)
+    seconds = (time.perf_counter() - t0) / len(chunk)
+    for i, (job, outcome) in enumerate(zip(chunk, outcomes)):
+        _write(job, outcome, store, group, envs, seconds, commit, holder["agents"], i)
+    return len(chunk)
+
+
+def _worker(raw: dict, root: str, chunk: list[Job], envs: int, commit: str, number: int) -> int:
+    import torch
+    torch.set_num_threads(1)
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, force=True)
+    return train_chunk(Plan(raw), Store(root), chunk, envs, commit, number)
+
+
+def run(plan: Plan, store: Store, selection: list[str], max_agents: int, envs: int,
+        workers: int = 1) -> int:
+    """Train the unfinished DRL jobs of the selection in groups, on `workers` processes; returns
+    the number of groups."""
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, force=True)
+    store.manifests.mkdir(parents=True, exist_ok=True)
+    info = manifest(selection, None, 0)
+    info["trainer"] = {"kind": "batch", "max_agents": max_agents, "envs_per_agent": envs,
+                       "workers": workers}
+    write_json(store.manifests / f"{info['started'].replace(':', '')}_{info['host']}_batch.json",
+               info)
+    chunks = _chunks(plan, store, selection, max_agents)
+    if workers <= 1:
+        for number, chunk in enumerate(chunks, 1):
+            train_chunk(plan, store, chunk, envs, info["commit"], number)
+        return len(chunks)
+    # every process computes on one thread: set before the processes start and import numba
+    single = {k: "1" for k in ("NUMBA_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                               "MKL_NUM_THREADS")}
+    saved = {k: os.environ.get(k) for k in single}
+    os.environ.update(single)
+    try:
+        with ProcessPoolExecutor(workers) as pool:
+            futures = [pool.submit(_worker, plan.raw, str(store.root), chunk, envs, info["commit"],
+                                   number) for number, chunk in enumerate(chunks, 1)]
+            for future in as_completed(futures):
+                future.result()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return len(chunks)

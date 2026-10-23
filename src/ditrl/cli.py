@@ -120,7 +120,8 @@ def cmd_batch(args) -> None:
     if not args.selection:
         raise SystemExit("batch run needs a selection (stages and/or experiment names)")
     from ditrl.batch.run import run
-    run(plan, Store(args.runs), args.selection, args.max_agents, args.envs_per_agent)
+    run(plan, Store(args.runs), args.selection, args.max_agents, args.envs_per_agent,
+        args.workers)
 
 
 def cmd_getoptis(args) -> None:
@@ -173,6 +174,8 @@ def main() -> None:
     batch.add_argument("action", choices=["check", "run", "regress"])
     batch.add_argument("selection", nargs="*", help="run: stages and/or experiment names")
     batch.add_argument("--max-agents", type=int, default=256, help="agents per group at most")
+    batch.add_argument("--workers", type=int, default=1,
+                       help="run: processes that train groups side by side, one thread each")
     batch.add_argument("--envs-per-agent", type=int, default=1,
                        help="1 collects as stable-baselines3 does; more changed learning "
                             "with the stepwise reward")
