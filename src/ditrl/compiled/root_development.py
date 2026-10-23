@@ -22,11 +22,20 @@ LAYERS = i8[:]   # soil layer of each compartment, numbered from 1
 
 @njit(f8(LAYERS, PROFILE, i8), cache=True)
 def _layer_thickness(layer, dz, layeri):
-    """Thickness of soil layer `layeri`: prof.dz[prof.Layer == layeri].sum() in the fork."""
+    """Thickness of soil layer `layeri`: prof.dz[prof.Layer == layeri].sum() in the fork. A layer
+    whose compartments follow each other, as in every profile the fork builds, is summed in place
+    as a view of `dz`; any other layer is gathered into an array first."""
     n = 0
+    first = -1
+    last = -1
     for i in range(layer.shape[0]):
         if layer[i] == layeri:
+            if n == 0:
+                first = i
+            last = i
             n += 1
+    if last - first + 1 == n:
+        return numpy_sum(dz[first:last + 1])
     parts = np.empty(n)
     n = 0
     for i in range(layer.shape[0]):
@@ -34,6 +43,21 @@ def _layer_thickness(layer, dz, layeri):
             parts[n] = dz[i]
             n += 1
     return numpy_sum(parts)
+
+
+@njit(i8(LAYERS), cache=True)
+def _number_of_layers(layer):
+    """Number of distinct soil layers: np.unique(prof.Layer).shape[0] in the fork."""
+    n = 0
+    for i in range(layer.shape[0]):
+        seen = False
+        for j in range(i):
+            if layer[j] == layer[i]:
+                seen = True
+                break
+        if not seen:
+            n += 1
+    return n
 
 
 @njit(i8(LAYERS, i8), cache=True)
@@ -66,7 +90,6 @@ def root_development(
     z_root_init = z_root * 1.0
 
     if growing_season == True:  # noqa: E712
-        n_layer = np.unique(layer).shape[0]
         # on the first day of the season the roots start at the minimum depth
         if dap == 1:
             z_root = zmin * 1.0
@@ -111,6 +134,7 @@ def root_development(
 
         # restrictive soil layers slow the expansion
         if zr > zmin:
+            n_layer = _number_of_layers(layer)  # the fork counts them before, but needs them here
             layeri = 1
             z_soil = _layer_thickness(layer, dz, layeri)
             while (numpy_round(z_soil, 2) <= zmin) and (layeri < n_layer):
