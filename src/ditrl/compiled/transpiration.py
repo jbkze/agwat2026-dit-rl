@@ -10,7 +10,7 @@ bit for bit.
 
 import numpy as np
 from aquacrop.entities.soilProfile import SoilProfileNT, SoilProfileNT_spec
-from aquacrop.solution.root_zone_water import root_zone_water
+from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
 from aquacrop.solution.water_stress import water_stress
 from numba import b1, f8, i8, njit, types
 
@@ -55,6 +55,7 @@ SIGNATURE = (
                                                  #   aer_days, r_cor
     f8, f8, f8, f8,                              # state: depletion, taw, irr_net_cum, cc_prev
     f8, f8, f8, f8, b1, f8,                      # tr_ratio, et0, CO2 now, CO2 reference, season, gdd
+    STATIC,                                      # root zone of the day (root_zone_static)
 )
 
 
@@ -67,7 +68,7 @@ def transpiration(
     dap, delayed_cds, age_days_ns, ccx_w_ns, cc_adj_ns, cc_ns, age_days, ccx_w, cc_adj, cc,
     surface_storage, day_submerged, aer_days_comp, z_root, th, t_early_sen, aer_days, r_cor,
     depletion, taw_state, irr_net_cum, cc_prev,
-    tr_ratio, et0, co2_current, co2_ref, growing_season, gdd,
+    tr_ratio, et0, co2_current, co2_ref, growing_season, gdd, rzs,
 ):
     """Transpiration of one day. Changes `th` and `aer_days_comp` in place and returns TrAct,
     TrPot_NS, TrPot0, IrrNet and the updated state values age_days_ns, age_days, day_submerged,
@@ -151,7 +152,7 @@ def transpiration(
 
         # Water stress in the root zone or in the top soil, whichever is wetter
         (_, dr_zt, dr_rz, taw_zt, taw_rz, th_rz_act, th_rz_s, th_rz_fc, th_rz_wp, th_rz_dry,
-         th_rz_aer) = root_zone_water(prof, z_root, th, z_top, zmin, aer)
+         th_rz_aer) = root_zone_dynamic(rzs, prof, th)
         if (dr_rz / taw_rz) <= (dr_zt / taw_zt):
             water_root_depletion = dr_rz
             taw = taw_rz
@@ -274,7 +275,7 @@ def transpiration(
         if (irr_method == 4) and (tr_pot > 0):
             irr_net = 0.0
             (_, dr_zt, dr_rz, taw_zt, taw_rz, th_rz_act, th_rz_s, th_rz_fc, th_rz_wp, th_rz_dry,
-             th_rz_aer) = root_zone_water(prof, z_root, th, z_top, zmin, aer)
+             th_rz_aer) = root_zone_dynamic(rzs, prof, th)
             depletion = dr_rz
             taw_state = taw_rz
             th_crit = th_rz_wp + ((net_irr_smt / 100) * (th_rz_fc - th_rz_wp))
@@ -345,6 +346,8 @@ def call_from_fork(Soil_Profile, Soil_nComp, Soil_zTop, Crop, IrrMngt_IrrMethod,
         c.surface_storage, c.day_submerged, c.aer_days_comp, c.z_root, c.th, c.t_early_sen,
         c.aer_days, c.r_cor,
         c.depletion, c.taw, c.irr_net_cum, c.cc_prev,
-        c.tr_ratio, et0, CO2.current_concentration, CO2.ref_concentration, growing_season, gdd)
+        c.tr_ratio, et0, CO2.current_concentration, CO2.ref_concentration, growing_season, gdd,
+        root_zone_static(Soil_Profile, float(c.z_root), float(Soil_zTop), float(Crop.Zmin),
+                         float(Crop.Aer)))
     c.t_pot = tr_pot0
     return tr_act, tr_pot_ns, tr_pot0, c, irr_net

@@ -9,6 +9,7 @@
     ditrl golden  record | compare [--ports]   reference seasons of the crop model, compiled ports
     ditrl speed   [--with-golden]              seasons per second, fork against compiled step
     ditrl batch   check | run <selection>      DRL training in batches of agents (ditrl.batch)
+    ditrl batch   regress record | compare     reference trainings of the batched trainer
     ditrl getoptis oracle [--workers N]        GET-OPTIS oracle of every year and budget
 
 A selection is any mix of stages ("stage1") and experiment names from config/plan.yaml.
@@ -108,6 +109,14 @@ def cmd_batch(args) -> None:
     if args.action == "check":
         from ditrl.batch.check import check
         raise SystemExit(0 if check(plan) else 1)
+    if args.action == "regress":
+        from ditrl.batch import regress
+        if args.selection == ["record"]:
+            regress.record(plan)
+            return
+        if args.selection == ["compare"]:
+            raise SystemExit(0 if regress.compare(plan) else 1)
+        raise SystemExit("batch regress needs record or compare")
     if not args.selection:
         raise SystemExit("batch run needs a selection (stages and/or experiment names)")
     from ditrl.batch.run import run
@@ -161,7 +170,7 @@ def main() -> None:
                        help="first record the reference seasons here and compare ports and step")
     speed.set_defaults(func=cmd_speed)
     batch = commands.add_parser("batch", help="DRL training in batches of agents (ditrl.batch)")
-    batch.add_argument("action", choices=["check", "run"])
+    batch.add_argument("action", choices=["check", "run", "regress"])
     batch.add_argument("selection", nargs="*", help="run: stages and/or experiment names")
     batch.add_argument("--max-agents", type=int, default=256, help="agents per group at most")
     batch.add_argument("--envs-per-agent", type=int, default=1,

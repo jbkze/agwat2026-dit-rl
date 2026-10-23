@@ -15,7 +15,7 @@ from numba import njit, prange
 import ditrl.sites  # noqa: F401  (sets the fork's DEVELOPMENT mode before aquacrop is imported)
 from aquacrop.entities.crop import CropStructNT
 from aquacrop.entities.soilProfile import SoilProfileNT
-from aquacrop.solution.root_zone_water import root_zone_water
+from ditrl.compiled.root_zone_water import root_zone_dynamic, root_zone_static
 from ditrl.compiled.biomass_accumulation import biomass_accumulation
 from ditrl.compiled.canopy_cover import canopy_cover
 from ditrl.compiled.drainage import drainage
@@ -126,11 +126,13 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
         precipitation, th, s.day_submerged, sr_inhb, bunds, z_bund, cn_adj_pct, soil_cn, adj_cn,
         z_cn, n_comp, dzsum, prof.th_wp, prof.th_fc)
     s.day_submerged = day_submerged
+    # the root zone of the day: every later step reads it with the same root depth and profile
+    rzs = root_zone_static(prof, s.z_root, z_top, c.Zmin, c.Aer)
     # 6. irrigation
     depletion, taw, irr_cum, irr_today = irrigation(
         irr_method, smt, app_eff, max_irr, irr_interval, schedule, depth, max_irr_season,
         s.growth_stage, s.irr_cum, s.e_pot, s.t_pot, s.z_root, th, s.dap, s.time_step_counter,
-        c.Zmin, c.Aer, prof, z_top, growing_season, precipitation, runoff)
+        c.Zmin, c.Aer, prof, z_top, growing_season, precipitation, runoff, rzs)
     s.depletion = depletion
     s.taw = taw
     s.irr_cum = irr_cum
@@ -159,7 +161,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
         s.canopy_cover_ns, s.canopy_cover, s.protected_seed, s.ccx_act, s.crop_dead,
         s.t_early_sen, s.ccx_w, s.z_root, th, s.dap, s.delayed_cds, s.gdd_cum, s.delayed_gdds,
         s.cc0_adj, s.ccx_act_ns, s.ccx_w_ns, s.ccx_early_sen, s.premat_senes,
-        s.exp, s.sto, s.sen, s.pol, s.sto_lin, gdd, et0, growing_season)
+        s.exp, s.sto, s.sen, s.pol, s.sto_lin, gdd, et0, growing_season, rzs)
     s.cc_prev = cc[0]
     s.canopy_cover = cc[1]
     s.canopy_cover_ns = cc[2]
@@ -206,7 +208,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
         s.canopy_cover_adj_ns, s.canopy_cover_ns, s.age_days, s.ccx_w, s.canopy_cover_adj,
         s.canopy_cover, s.surface_storage, s.day_submerged, aer_days_comp, s.z_root, th,
         s.t_early_sen, s.aer_days, s.r_cor, s.depletion, s.taw, s.irr_net_cum, s.cc_prev,
-        s.tr_ratio, et0, co2_current, co2_ref, growing_season, gdd)
+        s.tr_ratio, et0, co2_current, co2_ref, growing_season, gdd, rzs)
     tr_act = tr[0]
     tr_pot_ns = tr[1]
     tr_pot = tr[2]
@@ -247,7 +249,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
         c.a_HI, c.b_HI, c.YldFormCD, c.HIendCD, s.z_root, th, s.t_early_sen, s.hi_ref, s.dap,
         s.delayed_cds, s.yield_form, s.biomass, s.biomass_ns, s.canopy_cover, s.harvest_index,
         s.harvest_index_adj, s.pre_adj, s.f_pre, s.f_pol, s.s_cor1, s.s_cor2, s.fpost_upp,
-        s.fpost_dwn, s.f_post, et0, temp_max, temp_min, growing_season)
+        s.fpost_dwn, s.f_post, et0, temp_max, temp_min, growing_season, rzs)
     s.pre_adj = hi[0]
     s.f_pre = hi[1]
     s.f_pol = hi[2]
@@ -270,7 +272,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
         s.DryYield = 0.0
         s.FreshYield = 0.0
     # 20. root zone water
-    rz = root_zone_water(prof, float(s.z_root), th, z_top, float(c.Zmin), c.Aer)
+    rz = root_zone_dynamic(rzs, prof, th)
     # 21. net irrigation plus pre-irrigation
     irr_net = irr_net + pre_irr
     s.irr_net_cum = s.irr_net_cum + pre_irr
@@ -345,31 +347,43 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     return last_day or s.harvest_flag
 
 
+@njit(cache=True)
+def advance_season(b, state, crop, weather, in_window, harvest_today, last_day, t_now, finished,
+                   depth_first, n_days, prof0, soil, field_season, field_fallow, irr, co2,
+                   evap_time_steps, record_outputs, water_storage, water_flux, crop_growth,
+                   water_stress, final):
+    """Up to `n_days` days of season b, if it is not finished: `depth_first` mm on the first day,
+    then no irrigation, as one decision interval of the environment. Without `record_outputs`
+    every day writes its output rows into row 0."""
+    for k in range(n_days):
+        if finished[b]:
+            break
+        t = t_now[b]
+        row = 0
+        if record_outputs:
+            row = t
+        depth = 0.0
+        if k == 0:
+            depth = depth_first
+        done = _day(state[b], crop[b], t, weather[b, t], in_window[b, t], harvest_today[b, t],
+                    last_day[b, t], depth, prof0, soil, field_season, field_fallow, irr,
+                    co2[b, 0], co2[b, 1], evap_time_steps, water_storage[b, row],
+                    water_flux[b, row], crop_growth[b, row], water_stress[b, row], final[b])
+        finished[b] = done
+        if not done:
+            t_now[b] = t + 1
+
+
 @njit(parallel=True, cache=True)
 def _advance(state, crop, weather, in_window, harvest_today, last_day, t_now, finished, depths,
              n_days, prof0, soil, field_season, field_fallow, irr, co2, evap_time_steps,
              record_outputs, water_storage, water_flux, crop_growth, water_stress, final):
-    """Up to `n_days` days for every unfinished season: the season's depth on the first day, then
-    no irrigation, as one decision interval of the environment. Without `record_outputs` every day
-    writes its output rows into row 0."""
+    """`advance_season` for every season of the batch, in parallel."""
     for b in prange(state.shape[0]):
-        for k in range(n_days):
-            if finished[b]:
-                break
-            t = t_now[b]
-            row = 0
-            if record_outputs:
-                row = t
-            depth = 0.0
-            if k == 0:
-                depth = depths[b]
-            done = _day(state[b], crop[b], t, weather[b, t], in_window[b, t], harvest_today[b, t],
-                        last_day[b, t], depth, prof0, soil, field_season, field_fallow, irr,
-                        co2[b, 0], co2[b, 1], evap_time_steps, water_storage[b, row],
-                        water_flux[b, row], crop_growth[b, row], water_stress[b, row], final[b])
-            finished[b] = done
-            if not done:
-                t_now[b] = t + 1
+        advance_season(b, state, crop, weather, in_window, harvest_today, last_day, t_now,
+                       finished, depths[b], n_days, prof0, soil, field_season, field_fallow, irr,
+                       co2, evap_time_steps, record_outputs, water_storage, water_flux,
+                       crop_growth, water_stress, final)
 
 
 @njit(parallel=True, cache=True)
@@ -500,7 +514,7 @@ def _season_arrays(model, state_dtype, crop_dtype) -> dict[str, np.ndarray]:
         "state": state,
         "crop": crop,
         # all days of the simulation period, so that a forecast may look past the last step
-        "weather": np.array(model._weather[:len(span), :4], dtype=np.float64)[None],
+        "weather": np.ascontiguousarray(model._weather[:len(span), :4], dtype=np.float64)[None],
         "day_of_month": np.asarray(span.day[:steps], np.float64)[None],
         "month": np.asarray(span.month[:steps], np.float64)[None],
         "in_window": np.asarray((planting <= span[:-1]) & (span[:-1] <= harvest))[None],

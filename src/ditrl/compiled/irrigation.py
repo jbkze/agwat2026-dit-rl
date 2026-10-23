@@ -11,7 +11,7 @@ from numba import b1, f8, i8, njit, types
 
 import ditrl.sites  # noqa: F401  (sets the fork's DEVELOPMENT mode before aquacrop is imported)
 from aquacrop.entities.soilProfile import SoilProfileNT, SoilProfileNT_spec
-from aquacrop.solution.root_zone_water import root_zone_water
+from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
 
 # the fork's soil profile tuple as it arrives: contiguous arrays (the fork's own signature for it
 # allows any layout, which a contiguous argument does not match)
@@ -24,18 +24,19 @@ SIGNATURE = (
     f8, f8,                                # crop: Zmin, Aer
     PROFILE_TUPLE, f8, b1,                 # profile, top soil depth, growing season
     f8, f8,                                # rain, runoff
+    STATIC,                                # root zone of the day (root_zone_static)
 )
 
 
 @njit(SIGNATURE, cache=True)
 def irrigation(irr_method, smt, app_eff, max_irr, irr_interval, schedule, depth, max_irr_season,
                growth_stage, irr_cum, e_pot, t_pot, z_root, th, dap, time_step_counter,
-               crop_zmin, crop_aer, prof, z_top, growing_season, rain, runoff):
+               crop_zmin, crop_aer, prof, z_top, growing_season, rain, runoff, rzs):
     """Irrigation of one day. Returns the same values as the fork: depletion, total available
     water, cumulative irrigation and today's irrigation (mm)."""
     if growing_season == True:  # noqa: E712
         (wr_act, dr_zt, dr_rz, taw_zt, taw_rz, th_rz_act, th_rz_s, th_rz_fc, th_rz_wp, th_rz_dry,
-         th_rz_aer) = root_zone_water(prof, z_root, th, z_top, crop_zmin, crop_aer)
+         th_rz_aer) = root_zone_dynamic(rzs, prof, th)
         # depletion and available water of the root zone trigger irrigation
         dr = dr_rz
         taw = taw_rz
@@ -103,4 +104,5 @@ def call_from_fork(irr_method, smt, app_eff, max_irr, irr_interval, schedule, de
     return irrigation(irr_method, smt, app_eff, max_irr, irr_interval, schedule, depth,
                       max_irr_season, growth_stage, irr_cum, e_pot, t_pot, float(z_root), th, dap,
                       time_step_counter, float(crop.Zmin), crop.Aer, prof, z_top, growing_season,
-                      rain, runoff)
+                      rain, runoff, root_zone_static(prof, float(z_root), float(z_top),
+                                                     float(crop.Zmin), float(crop.Aer)))
