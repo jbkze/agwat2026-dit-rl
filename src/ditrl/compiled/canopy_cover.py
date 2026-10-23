@@ -3,8 +3,8 @@
 `update_CCx_CDC`.
 
 The fork's helpers take the growth or decline mode as a string; here it is a flag. The soil
-profile enters as the fork's named tuple, because the port calls the fork's compiled
-`root_zone_water` with it, as it calls the fork's compiled `water_stress`. Every arithmetic
+profile enters as the fork's named tuple, and the water stress comes from the port of the fork's
+`water_stress` (ditrl.compiled.water_stress). Every arithmetic
 operation keeps the order of the fork, and powers go through the C library's pow, as CPython's
 `**` does.
 """
@@ -12,7 +12,7 @@ operation keeps the order of the fork, and powers go through the C library's pow
 import numpy as np
 from aquacrop.entities.soilProfile import SoilProfileNT, SoilProfileNT_spec
 from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
-from aquacrop.solution.water_stress import water_stress
+from ditrl.compiled.water_stress import water_stress
 from numba import b1, f8, i8, njit, types
 
 from ditrl.compiled.pyfloat import c_pow  # CPython's ** (see pyfloat)
