@@ -16,6 +16,7 @@ import torch
 from ditrl.batch.env import CONSTRAINTS, BatchEnv
 from ditrl.batch.fused import FusedAgents
 from ditrl.batch.ppo import Agents, PPOConfig, advantages, to_tensor
+from ditrl.batch.rollout import EVALUATE, MASKED, collect
 from ditrl.compiled.season import StartStates
 
 
@@ -150,10 +151,10 @@ def _evaluate(env: BatchEnv, agents, lengths, per, years, budgets) -> list[list[
 
 
 def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: int = 0,
-                log=print, compiled_update: bool = True, keep: dict | None = None) -> list[Outcome]:
+                log=print, keep: dict | None = None) -> list[Outcome]:
     """Train every job of the group to its stopping point; returns one Outcome per job. The
-    update runs compiled (ditrl.batch.fused) unless `compiled_update` is False (torch). With a
-    `keep` dict, the trained agents are left in keep["agents"]."""
+    steps of a rollout run compiled (ditrl.batch.rollout), and so does the update
+    (ditrl.batch.fused). With a `keep` dict, the trained agents are left in keep["agents"]."""
     cfg, rule = group.ppo, group.training
     A, E = len(jobs), group.envs_per_agent
     if cfg.n_steps % E or rule["block_steps"] % E or group.eval_every % E:
@@ -167,8 +168,7 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
     env = _env(starts, group, jobs, E, lambda j: j.train_years, scale=scales, seed=seed)
     continuous = group.depths is None
     n_actions = 1 if continuous else len(group.depths)
-    make = FusedAgents if compiled_update else Agents
-    agents = make(env.width, n_actions, continuous, cfg, [j.seed for j in jobs])
+    agents = FusedAgents(env.width, n_actions, continuous, cfg, [j.seed for j in jobs])
     if keep is not None:
         keep["agents"] = agents
     out = [Outcome(scale=s) for s in scales]
@@ -178,54 +178,53 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
     steps = 0
     active = np.ones(A, bool)
     best = np.full(A, -np.inf)
-    stale = np.zeros(A, int)
-    block_yields = [[] for _ in range(A)]
+    stale = np.zeros(A, np.int64)
+    n_blocks = np.zeros(A, np.int64)
+    # yields of the seasons finished in the current block of each agent: at most one per step
+    yields = np.zeros((A, rule["block_steps"] + 2 * E))
+    n_yields = np.zeros(A, np.int64)
+    events = np.zeros((rule["max_steps"] // rule["block_steps"] * A + A, 6))
+    n_events = np.zeros(1, np.int64)
+    rule_args = (int(rule["block_steps"]), float(rule["tolerance"]), int(rule["patience"]),
+                 int(rule["min_steps"]))
+    n_act = n_actions
+    bufs = {"obs": np.zeros((T, A, E, env.width), np.float32),
+            "actions_d": np.zeros((T, A, E), np.int64),
+            "actions_c": np.zeros((T, A, E, n_act), np.float32),
+            "log_probs": np.zeros((T, A, E), np.float32), "values": np.zeros((T, A, E), np.float32),
+            "rewards": np.zeros((T, A, E), np.float32), "dones": np.zeros((T, A, E), np.float32),
+            "masks": np.zeros((T, A, E, n_act), np.bool_)}
+    depths = np.zeros(0) if continuous else env.depths
+    max_depth = env.max_depth if continuous else 0.0
     obs = env.reset()
     log(f"group of {A} agents x {E} environments: setup {time.perf_counter() - t0:.1f} s")
-    t_env = t_act = t_update = t_eval = 0.0
+    t_rollout = t_update = t_eval = 0.0
+    seen_events = 0
     while active.any() and steps < rule["max_steps"]:
-        buf = {k: [] for k in ("obs", "actions", "log_probs", "values", "rewards", "dones", "masks")}
-        for _ in range(T):
-            ta = time.perf_counter()
-            o = to_tensor(obs).view(A, E, -1)
-            masks = None
-            if not continuous:
-                masks = torch.as_tensor(env.action_masks()).view(A, E, -1)
-            actions, logp, values = agents.act(o, masks)
-            tb = time.perf_counter()
-            env_actions = actions.view(A * E, -1).numpy() if continuous else actions.view(-1).numpy()
-            obs, rewards, dones, ended = env.step(env_actions)
-            tc = time.perf_counter()
-            t_act += tb - ta
-            t_env += tc - tb
-            buf["obs"].append(o)
-            buf["actions"].append(actions)
-            buf["log_probs"].append(logp)
-            buf["values"].append(values)
-            buf["rewards"].append(to_tensor(rewards).view(A, E))
-            buf["dones"].append(to_tensor(dones).view(A, E))
-            if masks is not None:
-                buf["masks"].append(masks)
-            steps += E
-            for k, b in enumerate(ended["index"]):
-                block_yields[b // E].append(float(ended["yield_t_ha"][k]))
-            # stopping rule per agent, checked at every step as ditrl.drl does
-            for a in np.flatnonzero(active):
-                if steps < (len(out[a].blocks) + 1) * rule["block_steps"] or not block_yields[a]:
-                    continue
-                mean = float(np.mean(block_yields[a]))
-                stale[a] = 0 if mean > best[a] + rule["tolerance"] else stale[a] + 1
-                best[a] = max(best[a], mean)
-                out[a].blocks.append({"step": steps, "seasons": len(block_yields[a]),
-                                      "mean_training_yield": mean, "best_so_far": best[a]})
-                block_yields[a] = []
-                if stale[a] >= rule["patience"] and steps >= rule["min_steps"]:
-                    active[a] = False
+        t = 0
+        while t < T:
+            tr = time.perf_counter()
+            status, t, steps = collect(
+                t, T, E, steps, group.eval_every, rule_args, active, best, stale, n_blocks,
+                yields, n_yields, events, n_events, agents.pi_flat, agents.vf_flat,
+                agents.log_std, agents.pi_layout.sizes, agents.pi_layout.offsets,
+                agents.vf_layout.sizes, agents.vf_layout.offsets, continuous, agents.rng, depths,
+                max_depth, env.rng, env.compiled_args(), bufs["obs"], bufs["actions_d"],
+                bufs["actions_c"], bufs["log_probs"], bufs["values"], bufs["rewards"],
+                bufs["dones"], bufs["masks"], obs)
+            t_rollout += time.perf_counter() - tr
+            if status == MASKED:
+                raise RuntimeError("a masked depth was proposed")
+            for a, step, seasons, mean, best_so_far, stopped in events[seen_events:n_events[0]]:
+                a, step = int(a), int(step)
+                out[a].blocks.append({"step": step, "seasons": int(seasons),
+                                      "mean_training_yield": float(mean),
+                                      "best_so_far": float(best_so_far)})
+                if stopped:
                     out[a].stopped_by = "converged"
-                    out[a].steps_trained = steps
-                    # its seasons stop: the compiled step skips them and they are not restarted
-                    env.batch.finished[a * E:(a + 1) * E] = True
-            if steps % group.eval_every == 0:
+                    out[a].steps_trained = step
+            seen_events = int(n_events[0])
+            if status == EVALUATE:
                 te = time.perf_counter()
                 seasons = evaluate_val(agents)
                 for a in np.flatnonzero(active):
@@ -237,7 +236,14 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
             break
         tu = time.perf_counter()
         last = agents.value(to_tensor(obs).view(A, E, -1))
-        rollout = {k: torch.stack(v) for k, v in buf.items() if v}   # [T, A, E, ...]
+        rollout = {"obs": torch.from_numpy(bufs["obs"]),
+                   "actions": torch.from_numpy(bufs["actions_c" if continuous else "actions_d"]),
+                   "log_probs": torch.from_numpy(bufs["log_probs"]),
+                   "values": torch.from_numpy(bufs["values"]),
+                   "rewards": torch.from_numpy(bufs["rewards"]),
+                   "dones": torch.from_numpy(bufs["dones"])}   # [T, A, E, ...]
+        if not continuous:
+            rollout["masks"] = torch.from_numpy(bufs["masks"])
         adv, ret = advantages(rollout["rewards"], rollout["values"], rollout["dones"], last,
                               cfg.gamma, cfg.gae_lambda)
         flat = lambda x: x.transpose(0, 1).reshape(A, T * E, *x.shape[3:])   # noqa: E731
@@ -250,7 +256,7 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
         t_update += time.perf_counter() - tu
         if steps % (10 * cfg.n_steps) == 0:
             log(f"  {steps:8d} steps per agent, {active.sum()} of {A} still training, "
-                f"{time.perf_counter() - t0:7.1f} s (env {t_env:.1f}, act {t_act:.1f}, "
+                f"{time.perf_counter() - t0:7.1f} s (rollout {t_rollout:.1f}, "
                 f"update {t_update:.1f}, eval {t_eval:.1f})")
     for a in np.flatnonzero(active):
         out[a].steps_trained = steps
@@ -266,6 +272,6 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
     t_eval += time.perf_counter() - te
     total = time.perf_counter() - t0
     log(f"done: {total:.1f} s for {A} agents, {sum(o.steps_trained for o in out)} agent steps "
-        f"({sum(o.steps_trained for o in out) / total:.0f} per second); env {t_env:.1f} s, act "
-        f"{t_act:.1f} s, update {t_update:.1f} s, eval {t_eval:.1f} s")
+        f"({sum(o.steps_trained for o in out) / total:.0f} per second); rollout {t_rollout:.1f} s, "
+        f"update {t_update:.1f} s, eval {t_eval:.1f} s")
     return out

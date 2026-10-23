@@ -10,12 +10,14 @@ from __future__ import annotations
 import numpy as np
 from numba import njit, prange
 
-from ditrl.compiled.season import StartStates
+from ditrl.compiled.season import StartStates, advance_season
 from ditrl.observations import FORECAST_DAYS, GROWTH_STAGES, PRECIPITATION, REFERENCE_ET
 
 BUDGET_TOLERANCE_MM = 1e-9   # as in ditrl.env
 CONSTRAINTS = {"mask": 0, "clip": 1, "reject": 2, "penalty": 3}
 REWARDS = {"dense": 0, "terminal": 1, "profit": 2}
+MASK, REJECT, PENALTY = CONSTRAINTS["mask"], CONSTRAINTS["reject"], CONSTRAINTS["penalty"]
+DENSE, PROFIT = REWARDS["dense"], REWARDS["profit"]
 
 # Observation features in the order of ditrl.observations.FEATURES, with their number of values.
 FEATURES = ["remaining_budget", "root_zone_water", "deep_percolation", "expansion_stress",
@@ -55,55 +57,63 @@ def _weather_block(weather, lo, hi, out, k, mean):
 def _observe(codes, state, flux, weather, day_of_month, month, t_now, remaining, scale_mean,
              scale_std, scaled, obs):
     """Observation of every season (float32, as ditrl.env), optionally scaled."""
-    n_days = weather.shape[1]
     for b in prange(state.shape[0]):
-        s = state[b]
-        t = t_now[b]
-        values = np.empty(obs.shape[1])
-        k = 0
-        for code in codes:
-            if code == 0:
-                values[k] = remaining[b]
-            elif code == 1:
-                values[k] = flux[b, WR]
-            elif code == 2:
-                values[k] = flux[b, DEEP_PERC]
-            elif code == 3:
-                values[k] = s.exp
-            elif code == 4:
-                values[k] = s.growth_stage
-            elif code == 5:
-                values[k] = day_of_month[b, t]
-            elif code == 6:
-                values[k] = month[b, t]
-            elif code == 7:
-                values[k] = s.depletion / s.taw if s.taw > 0 else 0.0
-            elif code == 8:
-                values[k] = s.dap
-            elif code == 9:
-                values[k] = s.irr_cum
-            elif code == 10:
-                values[k] = s.canopy_cover
-            elif code == 11:
-                values[k] = s.biomass
-            elif code == 12:
-                _weather_block(weather[b], max(0, t - FORECAST_DAYS), max(0, t), values, k, True)
-            elif code == 13:
-                _weather_block(weather[b], max(0, t - s.dap), max(0, t), values, k, False)
-            elif code == 14:
-                _weather_block(weather[b], max(0, t - 1), max(0, t), values, k, True)
-            elif code == 15:
-                stage = min(max(s.growth_stage - 1, 0), GROWTH_STAGES - 1)
-                for i in range(GROWTH_STAGES):
-                    values[k + i] = 1.0 if i == stage else 0.0
-            else:
-                _weather_block(weather[b], t, min(t + FORECAST_DAYS, n_days), values, k, True)
-            k += WIDTHS_ARRAY[code]
-        for i in range(obs.shape[1]):
-            v = np.float32(values[i])
-            if scaled[b]:
-                v = np.float32((np.float64(v) - scale_mean[b, i]) / scale_std[b, i])
-            obs[b, i] = v
+        observe_season(b, codes, state, flux, weather, day_of_month, month, t_now, remaining[b],
+                       scale_mean, scale_std, scaled, obs)
+
+
+@njit(cache=True)
+def observe_season(b, codes, state, flux, weather, day_of_month, month, t_now, remaining,
+                   scale_mean, scale_std, scaled, obs):
+    """Observation of season b into obs[b]; `remaining` is its remaining budget."""
+    n_days = weather.shape[1]
+    s = state[b]
+    t = t_now[b]
+    values = np.empty(obs.shape[1])
+    k = 0
+    for code in codes:
+        if code == 0:
+            values[k] = remaining
+        elif code == 1:
+            values[k] = flux[b, WR]
+        elif code == 2:
+            values[k] = flux[b, DEEP_PERC]
+        elif code == 3:
+            values[k] = s.exp
+        elif code == 4:
+            values[k] = s.growth_stage
+        elif code == 5:
+            values[k] = day_of_month[b, t]
+        elif code == 6:
+            values[k] = month[b, t]
+        elif code == 7:
+            values[k] = s.depletion / s.taw if s.taw > 0 else 0.0
+        elif code == 8:
+            values[k] = s.dap
+        elif code == 9:
+            values[k] = s.irr_cum
+        elif code == 10:
+            values[k] = s.canopy_cover
+        elif code == 11:
+            values[k] = s.biomass
+        elif code == 12:
+            _weather_block(weather[b], max(0, t - FORECAST_DAYS), max(0, t), values, k, True)
+        elif code == 13:
+            _weather_block(weather[b], max(0, t - s.dap), max(0, t), values, k, False)
+        elif code == 14:
+            _weather_block(weather[b], max(0, t - 1), max(0, t), values, k, True)
+        elif code == 15:
+            stage = min(max(s.growth_stage - 1, 0), GROWTH_STAGES - 1)
+            for i in range(GROWTH_STAGES):
+                values[k + i] = 1.0 if i == stage else 0.0
+        else:
+            _weather_block(weather[b], t, min(t + FORECAST_DAYS, n_days), values, k, True)
+        k += WIDTHS_ARRAY[code]
+    for i in range(obs.shape[1]):
+        v = np.float32(values[i])
+        if scaled[b]:
+            v = np.float32((np.float64(v) - scale_mean[b, i]) / scale_std[b, i])
+        obs[b, i] = v
 
 
 WIDTHS_ARRAY = np.array(WIDTHS, np.int64)
@@ -227,42 +237,120 @@ class BatchEnv:
     def step(self, actions):
         """Apply one decision in every running season. Returns the observations, rewards and
         done flags, and for the seasons that ended their year, yield and water use."""
-        active = ~self.batch.finished
-        proposed = self.proposed_depth(actions)
-        remaining = self.remaining
-        infeasible = proposed > remaining + BUDGET_TOLERANCE_MM
-        if (infeasible & active & (self.constraint == CONSTRAINTS["mask"])).any():
+        n = self.n
+        reward, done = np.zeros(n), np.zeros(n, np.bool_)
+        ended_year, ended_dead = np.zeros(n, np.int64), np.zeros(n, np.bool_)
+        ended_yield, ended_irrigation = np.zeros(n), np.zeros(n)
+        if env_step(self.proposed_depth(actions), self.rng, *self.compiled_args(), reward, done,
+                    ended_year, ended_yield, ended_irrigation, ended_dead):
             raise RuntimeError("a masked depth was proposed")
-        rejected = infeasible & ((self.constraint == CONSTRAINTS["reject"])
-                                 | (self.constraint == CONSTRAINTS["penalty"]))
-        depth = np.where(rejected, 0.0, proposed)
-        applied = np.clip(depth, 0.0, np.maximum(remaining, 0.0))
-        applied = np.where(active, applied, 0.0)
-        self.used += applied
-        self.batch.advance(applied, days=self.interval)
-
-        done = self.batch.finished & active
-        flux = self.batch.water_flux[:, 0]
-        et = flux[:, TR] + flux[:, ES]
-        et_pot = flux[:, TR_POT] + flux[:, ES_POT]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            dense = np.where(et_pot > 0, et / et_pot, 0.0)
-        final = self.batch.final
-        crop, water, fixed = self.prices
-        profit = crop * final[:, DRY_YIELD] - water * final[:, IRRIGATION] - fixed
-        reward = np.where(self.reward_kind == REWARDS["dense"], self.dense_weight * dense, 0.0)
-        reward = np.where(done, np.where(self.reward_kind == REWARDS["profit"], profit,
-                                         final[:, DRY_YIELD]), reward)
-        reward = np.where(rejected & (self.constraint == CONSTRAINTS["penalty"]),
-                          reward - self.penalty, reward)
-        reward = np.where(active, reward, 0.0)
-        ended = {"index": np.flatnonzero(done), "year": self.year[done].copy(),
-                 "yield_t_ha": final[done, DRY_YIELD].copy(),
-                 "irrigation_mm": final[done, IRRIGATION].copy(),
-                 "crop_dead": self.batch.state["crop_dead"][done].copy()}
-        if self.auto_reset and done.any():
-            idx = ended["index"]
-            self._start(idx, self.pool[idx, self.rng.integers(0, self.pool_size[idx])])
-        self._observe()
-        self.obs[self.batch.finished] = 0.0   # finished and not restarted: never used
+        ended = {"index": np.flatnonzero(done), "year": ended_year[done],
+                 "yield_t_ha": ended_yield[done], "irrigation_mm": ended_irrigation[done],
+                 "crop_dead": ended_dead[done]}
         return self.obs.copy(), reward, done, ended   # a copy, as in reset
+
+    def compiled_args(self) -> tuple:
+        """Everything `env_step` needs besides the depths, the generator and the outputs."""
+        if getattr(self, "_args", None) is None:
+            b = self.batch
+            if b.record_outputs:
+                raise ValueError("a BatchEnv needs a batch without recorded outputs")
+            # a season starts by copying the bytes of its year's rows, which is what
+            # StartStates.reset_rows does with numpy
+            pairs = [(getattr(b, key), self.table[key]) for key in self.table if key != "last_flux"]
+            pairs.append((b.water_flux, self.table["last_flux"]))
+            rows = lambda a: np.ascontiguousarray(a).view(np.uint8).reshape(len(a), -1)  # noqa: E731
+            for dst, _ in pairs:
+                if not dst.flags.c_contiguous:
+                    raise ValueError("batch arrays must be contiguous")
+            dst = tuple(rows(d) for d, _ in pairs)
+            src = tuple(rows(s) for _, s in pairs)
+            self._args = (
+                self.budget, self.used, self.constraint, self.reward_kind, self.penalty,
+                self.dense_weight, np.array(self.prices, np.float64), self.auto_reset, self.pool,
+                self.pool_size, self.budget_pool, self.budget_pool_size, self.year,
+                self.year_of_row, dst, src, self.interval, b.state, b.crop, b.weather,
+                b.in_window, b.harvest_today, b.last_day, b.t_now, b.finished, b.prof, b.soil,
+                b.field_season, b.field_fallow, b.irr, b.co2, b.evap_time_steps, b.water_storage,
+                b.water_flux, b.crop_growth, b.water_stress, b.final, b.day_of_month, b.month,
+                self.codes, self.scale_mean, self.scale_std, self.scaled, self.obs)
+        return self._args
+
+
+@njit(cache=True)
+def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dense_weight, prices,
+             auto_reset, pool, pool_size, budget_pool, budget_pool_size, year, year_of_row,
+             dst_rows, src_rows, interval, state, crop, weather, in_window, harvest_today,
+             last_day, t_now, finished, prof, soil, field_season, field_fallow, irr, co2,
+             evap_time_steps, water_storage, water_flux, crop_growth, water_stress, final,
+             day_of_month, month, codes, scale_mean, scale_std, scaled, obs,
+             reward, done, ended_year, ended_yield, ended_irrigation, ended_dead):
+    """BatchEnv.step for the proposed depths (mm), compiled: budget handling, the days of the
+    decision interval, rewards, the restart of finished seasons (random numbers from `rng` in the
+    order numpy draws them) and the next observations. Returns True, and changes nothing, if a
+    masked depth was proposed for a running season."""
+    n = proposed.shape[0]
+    for b in range(n):
+        if (not finished[b] and constraint[b] == MASK
+                and proposed[b] > budget[b] - used[b] + BUDGET_TOLERANCE_MM):
+            return True
+    active = ~finished
+    rejected = np.zeros(n, np.bool_)
+    for b in range(n):
+        remaining = budget[b] - used[b]
+        infeasible = proposed[b] > remaining + BUDGET_TOLERANCE_MM
+        rejected[b] = infeasible and (constraint[b] == REJECT or constraint[b] == PENALTY)
+        depth = 0.0 if rejected[b] else proposed[b]
+        applied = min(max(depth, 0.0), max(remaining, 0.0))
+        if not active[b]:
+            applied = 0.0
+        used[b] += applied
+        advance_season(b, state, crop, weather, in_window, harvest_today, last_day, t_now,
+                       finished, applied, interval, prof, soil, field_season, field_fallow, irr,
+                       co2, evap_time_steps, False, water_storage, water_flux, crop_growth,
+                       water_stress, final)
+    crop_price, water_price, fixed = prices[0], prices[1], prices[2]
+    n_done = 0
+    for b in range(n):
+        done[b] = finished[b] and active[b]
+        flux = water_flux[b, 0]
+        et = flux[TR] + flux[ES]
+        et_pot = flux[TR_POT] + flux[ES_POT]
+        dense = et / et_pot if et_pot > 0 else 0.0
+        r = dense_weight[b] * dense if reward_kind[b] == DENSE else 0.0
+        if done[b]:
+            if reward_kind[b] == PROFIT:
+                r = crop_price * final[b, DRY_YIELD] - water_price * final[b, IRRIGATION] - fixed
+            else:
+                r = final[b, DRY_YIELD]
+        if rejected[b] and constraint[b] == PENALTY:
+            r = r - penalty[b]
+        reward[b] = r if active[b] else 0.0
+        if done[b]:
+            n_done += 1
+            ended_year[b] = year[b]
+            ended_yield[b] = final[b, DRY_YIELD]
+            ended_irrigation[b] = final[b, IRRIGATION]
+            ended_dead[b] = state[b].crop_dead
+    if auto_reset and n_done > 0:
+        idx = np.flatnonzero(done)
+        rows = np.empty(n_done, np.int64)
+        for k in range(n_done):   # first every season's year, then every season's budget
+            rows[k] = pool[idx[k], rng.integers(0, pool_size[idx[k]])]
+        for k in range(n_done):
+            b = idx[k]
+            for a in range(len(dst_rows)):
+                dst_rows[a][b, :] = src_rows[a][rows[k], :]
+            used[b] = 0.0
+            year[b] = year_of_row[rows[k]]
+        for k in range(n_done):
+            b = idx[k]
+            budget[b] = budget_pool[b, rng.integers(0, budget_pool_size[b])]
+    flux_now = water_flux[:, 0]
+    for b in range(n):
+        if finished[b]:   # finished and not restarted: never used
+            obs[b, :] = 0.0
+        else:
+            observe_season(b, codes, state, flux_now, weather, day_of_month, month, t_now,
+                           budget[b] - used[b], scale_mean, scale_std, scaled, obs)
+    return False

@@ -11,7 +11,7 @@ operation keeps the order of the fork, and powers go through the C library's pow
 
 import numpy as np
 from aquacrop.entities.soilProfile import SoilProfileNT, SoilProfileNT_spec
-from aquacrop.solution.root_zone_water import root_zone_water
+from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
 from aquacrop.solution.water_stress import water_stress
 from numba import b1, f8, i8, njit, types
 
@@ -93,6 +93,7 @@ SIGNATURE = (
     f8, f8, f8, f8, b1,                     # state: CC0adj, CCxAct_NS, CCxW_NS, CCxEarlySen, PrematSenes
     f8, f8, f8, f8, f8,                     # state: Ksw exp, sto, sen, pol, sto_lin
     f8, f8, b1,                             # gdd, et0, growing season
+    STATIC,                                 # root zone of the day (root_zone_static)
 )
 
 
@@ -108,7 +109,7 @@ def canopy_cover(
     z_root, th, dap, delayed_cds, gdd_cum, delayed_gdds,
     cc0_adj, ccx_act_ns, ccx_w_ns, ccx_early_sen, premat_senes,
     ksw_exp, ksw_sto, ksw_sen, ksw_pol, ksw_sto_lin,
-    gdd, et0, growing_season,
+    gdd, et0, growing_season, rzs,
 ):
     """Canopy growth or decline of one day. Returns, as the fork sets them on the state:
     cc_prev, canopy_cover, canopy_cover_ns, ccx_act, ccx_act_ns, ccx_w, ccx_w_ns, cc0_adj,
@@ -129,7 +130,7 @@ def canopy_cover(
 
     if growing_season == True:  # noqa: E712
         # root zone depletion and total available water, of the root zone or of the top soil
-        rzw = root_zone_water(prof, z_root, th, soil_ztop, crop_zmin, crop_aer)
+        rzw = root_zone_dynamic(rzs, prof, th)
         dr_zt = rzw[1]
         dr_rz = rzw[2]
         taw_zt = rzw[3]
@@ -354,7 +355,9 @@ def call_from_fork(Crop, prof, Soil_zTop, InitCond, gdd, et0, growing_season):
         c.z_root, c.th, c.dap, c.delayed_cds, c.gdd_cum, c.delayed_gdds,
         c.cc0_adj, c.ccx_act_ns, c.ccx_w_ns, c.ccx_early_sen, c.premat_senes,
         c.exp, c.sto, c.sen, c.pol, c.sto_lin,
-        gdd, et0, growing_season)
+        gdd, et0, growing_season,
+        root_zone_static(prof, float(c.z_root), float(Soil_zTop), float(Crop.Zmin),
+                         float(Crop.Aer)))
     f = np.float64
     c.cc_prev = f(out[0])
     c.canopy_cover = f(out[1])

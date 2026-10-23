@@ -10,7 +10,7 @@ the order of the fork, because the results must match it bit for bit.
 """
 
 import numpy as np
-from aquacrop.solution.root_zone_water import root_zone_water
+from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
 from aquacrop.solution.water_stress import water_stress
 from numba import b1, f8, i8, njit
 
@@ -204,6 +204,7 @@ SIGNATURE = (
                                                     #   pre_adj, f_pre, f_pol, s_cor1, s_cor2,
                                                     #   fpost_upp, fpost_dwn, f_post
     f8, f8, f8, b1,                                 # et0, temp_max, temp_min, growing season
+    STATIC,                                         # root zone of the day (root_zone_static)
 )
 
 
@@ -216,7 +217,7 @@ def harvest_index(
     canopy_dev_end_cd, a_hi, b_hi, yld_form_cd, hi_end_cd,
     z_root, th, t_early_sen, hi_ref, dap, delayed_cds, yield_form, biomass, biomass_ns, cc,
     hi, hi_adj, pre_adj, f_pre, f_pol, s_cor1, s_cor2, fpost_upp, fpost_dwn, f_post,
-    et0, temp_max, temp_min, growing_season,
+    et0, temp_max, temp_min, growing_season, rzs,
 ):
     """Harvest index of the day. Returns pre_adj, f_pre, f_pol, s_cor1, s_cor2, fpost_upp,
     fpost_dwn, f_post, harvest_index and harvest_index_adj, as the fork leaves them in the state."""
@@ -226,8 +227,7 @@ def harvest_index(
 
     if growing_season == True:  # noqa: E712
         # water stress in the root zone or in the top soil, whichever is wetter
-        _, dr_zt, dr_rz, taw_zt, taw_rz, _, _, _, _, _, _ = root_zone_water(
-            prof, z_root, th, z_top, zmin, aer)
+        _, dr_zt, dr_rz, taw_zt, taw_rz, _, _, _, _, _, _ = root_zone_dynamic(rzs, prof, th)
         if (dr_rz / taw_rz) <= (dr_zt / taw_zt):
             water_root_depletion = dr_rz
             taw = taw_rz
@@ -304,5 +304,7 @@ def call_from_fork(prof, Soil_zTop, Crop, InitCond, et0, temp_max, temp_min, gro
         c.biomass_ns, c.canopy_cover,
         c.harvest_index, c.harvest_index_adj, c.pre_adj, c.f_pre, c.f_pol, c.s_cor1, c.s_cor2,
         c.fpost_upp, c.fpost_dwn, c.f_post,
-        et0, temp_max, temp_min, growing_season)
+        et0, temp_max, temp_min, growing_season,
+        root_zone_static(prof, float(c.z_root), float(Soil_zTop), float(Crop.Zmin),
+                         float(Crop.Aer)))
     return c

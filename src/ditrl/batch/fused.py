@@ -304,47 +304,57 @@ def act(pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks,
     policy's sampling of ditrl.batch.ppo.Agents.act, with the random numbers given
     (uniforms[A, N] for a discrete, normals[A, N, n_act] for a continuous action)."""
     for a in prange(pi.shape[0]):
-        x = np.ascontiguousarray(obs[a])
-        out, _ = _forward(x, pi[a], pi_sizes, pi_offsets)
-        v, _ = _forward(x, vf[a], vf_sizes, vf_offsets)
-        n_act = out.shape[1]
-        for i in range(x.shape[0]):
-            values[a, i] = v[i, 0]
-            if continuous:
-                lp = np.float32(0.0)
-                for j in range(n_act):
-                    std = np.exp(log_std[a, j])
-                    z = np.float32(0.0) if deterministic else normals[a, i, j]
-                    actions_c[a, i, j] = out[i, j] + std * z
-                    lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
-                log_probs[a, i] = lp
-            else:
-                mx = np.float32(-3.0e38)
+        act_agent(a, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks,
+                  has_masks, continuous, deterministic, uniforms, normals, actions_d, actions_c,
+                  log_probs, values)
+
+
+@njit(cache=True)
+def act_agent(a, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks,
+              has_masks, continuous, deterministic, uniforms, normals, actions_d, actions_c,
+              log_probs, values):
+    """`act` for agent a."""
+    x = np.ascontiguousarray(obs[a])
+    out, _ = _forward(x, pi[a], pi_sizes, pi_offsets)
+    v, _ = _forward(x, vf[a], vf_sizes, vf_offsets)
+    n_act = out.shape[1]
+    for i in range(x.shape[0]):
+        values[a, i] = v[i, 0]
+        if continuous:
+            lp = np.float32(0.0)
+            for j in range(n_act):
+                std = np.exp(log_std[a, j])
+                z = np.float32(0.0) if deterministic else normals[a, i, j]
+                actions_c[a, i, j] = out[i, j] + std * z
+                lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
+            log_probs[a, i] = lp
+        else:
+            mx = np.float32(-3.0e38)
+            for j in range(n_act):
+                if has_masks and not masks[a, i, j]:
+                    out[i, j] = np.float32(-1e8)
+                mx = max(mx, out[i, j])
+            s = np.float32(0.0)
+            for j in range(n_act):
+                s += np.exp(out[i, j] - mx)
+            lse = mx + np.log(s)
+            if deterministic:
+                pick = 0
+                for j in range(1, n_act):
+                    if out[i, j] > out[i, pick]:
+                        pick = j
+            else:   # inverse transform of one uniform number
+                u = uniforms[a, i]
+                c = np.float32(0.0)
+                pick = n_act - 1
                 for j in range(n_act):
                     if has_masks and not masks[a, i, j]:
-                        out[i, j] = np.float32(-1e8)
-                    mx = max(mx, out[i, j])
-                s = np.float32(0.0)
-                for j in range(n_act):
-                    s += np.exp(out[i, j] - mx)
-                lse = mx + np.log(s)
-                if deterministic:
-                    pick = 0
-                    for j in range(1, n_act):
-                        if out[i, j] > out[i, pick]:
-                            pick = j
-                else:   # inverse transform of one uniform number
-                    u = uniforms[a, i]
-                    c = np.float32(0.0)
-                    pick = n_act - 1
-                    for j in range(n_act):
-                        if has_masks and not masks[a, i, j]:
-                            continue
-                        c += np.exp(out[i, j] - lse)
-                        if u < c:
-                            pick = j
-                            break
-                    while has_masks and not masks[a, i, pick]:   # rounding left u above c
-                        pick -= 1
-                actions_d[a, i] = pick
-                log_probs[a, i] = out[i, pick] - lse
+                        continue
+                    c += np.exp(out[i, j] - lse)
+                    if u < c:
+                        pick = j
+                        break
+                while has_masks and not masks[a, i, pick]:   # rounding left u above c
+                    pick -= 1
+            actions_d[a, i] = pick
+            log_probs[a, i] = out[i, pick] - lse
