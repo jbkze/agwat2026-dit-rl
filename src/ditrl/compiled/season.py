@@ -15,7 +15,8 @@ from numba import njit, prange
 import ditrl.sites  # noqa: F401  (sets the fork's DEVELOPMENT mode before aquacrop is imported)
 from aquacrop.entities.crop import CropStructNT
 from aquacrop.entities.soilProfile import SoilProfileNT
-from ditrl.compiled.root_zone_water import root_zone_dynamic, root_zone_static
+from ditrl.compiled.root_zone_water import (cache_width, root_zone_dynamic,
+                                            root_zone_static_cached)
 from ditrl.compiled.biomass_accumulation import biomass_accumulation
 from ditrl.compiled.canopy_cover import canopy_cover
 from ditrl.compiled.drainage import drainage
@@ -66,10 +67,10 @@ assert SoilProfileNT._fields == (
 @njit(cache=True, error_model="numpy")
 def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
          prof0, soil, field_season, field_fallow, irr, co2_current, co2_ref, evap_time_steps,
-         ws_row, wf_row, cg_row, wst_row, final):
+         ws_row, wf_row, cg_row, wst_row, final, rz_row):
     """One day of AquaCrop's daily step for the state `s` and crop `c`, in the order of the fork.
-    Writes the output rows of the day and, at harvest, the final values. Returns True when the
-    season is finished."""
+    Writes the output rows of the day and, at harvest, the final values (`rz_row` keeps the
+    season's static root zone between days). Returns True when the season is finished."""
     temp_min = weather[0]
     temp_max = weather[1]
     precipitation = weather[2]
@@ -127,7 +128,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
         z_cn, n_comp, dzsum, prof.th_wp, prof.th_fc)
     s.day_submerged = day_submerged
     # the root zone of the day: every later step reads it with the same root depth and profile
-    rzs = root_zone_static(prof, s.z_root, z_top, c.Zmin, c.Aer)
+    rzs = root_zone_static_cached(prof, s.z_root, z_top, c.Zmin, c.Aer, rz_row)
     # 6. irrigation
     depletion, taw, irr_cum, irr_today = irrigation(
         irr_method, smt, app_eff, max_irr, irr_interval, schedule, depth, max_irr_season,
@@ -351,7 +352,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
 def advance_season(b, state, crop, weather, in_window, harvest_today, last_day, t_now, finished,
                    depth_first, n_days, prof0, soil, field_season, field_fallow, irr, co2,
                    evap_time_steps, record_outputs, water_storage, water_flux, crop_growth,
-                   water_stress, final):
+                   water_stress, final, rz_cache):
     """Up to `n_days` days of season b, if it is not finished: `depth_first` mm on the first day,
     then no irrigation, as one decision interval of the environment. Without `record_outputs`
     every day writes its output rows into row 0."""
@@ -368,7 +369,8 @@ def advance_season(b, state, crop, weather, in_window, harvest_today, last_day, 
         done = _day(state[b], crop[b], t, weather[b, t], in_window[b, t], harvest_today[b, t],
                     last_day[b, t], depth, prof0, soil, field_season, field_fallow, irr,
                     co2[b, 0], co2[b, 1], evap_time_steps, water_storage[b, row],
-                    water_flux[b, row], crop_growth[b, row], water_stress[b, row], final[b])
+                    water_flux[b, row], crop_growth[b, row], water_stress[b, row], final[b],
+                    rz_cache[b])
         finished[b] = done
         if not done:
             t_now[b] = t + 1
@@ -377,19 +379,20 @@ def advance_season(b, state, crop, weather, in_window, harvest_today, last_day, 
 @njit(parallel=True, cache=True)
 def _advance(state, crop, weather, in_window, harvest_today, last_day, t_now, finished, depths,
              n_days, prof0, soil, field_season, field_fallow, irr, co2, evap_time_steps,
-             record_outputs, water_storage, water_flux, crop_growth, water_stress, final):
+             record_outputs, water_storage, water_flux, crop_growth, water_stress, final,
+             rz_cache):
     """`advance_season` for every season of the batch, in parallel."""
     for b in prange(state.shape[0]):
         advance_season(b, state, crop, weather, in_window, harvest_today, last_day, t_now,
                        finished, depths[b], n_days, prof0, soil, field_season, field_fallow, irr,
                        co2, evap_time_steps, record_outputs, water_storage, water_flux,
-                       crop_growth, water_stress, final)
+                       crop_growth, water_stress, final, rz_cache)
 
 
 @njit(parallel=True, cache=True)
 def _run_schedules(state, crop, weather, in_window, harvest_today, last_day, t_now, finished,
                    schedules, prof0, soil, field_season, field_fallow, irr, co2, evap_time_steps,
-                   water_storage, water_flux, crop_growth, water_stress, final):
+                   water_storage, water_flux, crop_growth, water_stress, final, rz_cache):
     """Every season to its end, with schedules[b, t] mm on day t (0 mm after the schedule)."""
     for b in prange(state.shape[0]):
         while not finished[b]:
@@ -400,7 +403,8 @@ def _run_schedules(state, crop, weather, in_window, harvest_today, last_day, t_n
             done = _day(state[b], crop[b], t, weather[b, t], in_window[b, t], harvest_today[b, t],
                         last_day[b, t], depth, prof0, soil, field_season, field_fallow, irr,
                         co2[b, 0], co2[b, 1], evap_time_steps, water_storage[b, 0],
-                        water_flux[b, 0], crop_growth[b, 0], water_stress[b, 0], final[b])
+                        water_flux[b, 0], crop_growth[b, 0], water_stress[b, 0], final[b],
+                        rz_cache[b])
             finished[b] = done
             if not done:
                 t_now[b] = t + 1
@@ -614,6 +618,9 @@ class SeasonBatch:
         self.record_outputs = record_outputs
         for key, value in arrays.items():
             setattr(self, key, value)
+        # each season's static root zone, kept between days; its key makes a stale row harmless,
+        # so a restarted season needs no reset
+        self.rz_cache = np.full((len(self.state), cache_width(len(self.prof.dz))), -1.0)
         if not record_outputs:  # one row per season and table, overwritten every day
             n = len(self.state)
             for name, columns in zip(OUTPUT_TABLES, OUTPUT_COLUMNS):
@@ -630,7 +637,7 @@ class SeasonBatch:
                  self.last_day, self.t_now, self.finished, np.asarray(depths, np.float64),
                  int(days), self.prof, self.soil, self.field_season, self.field_fallow, self.irr,
                  self.co2, self.evap_time_steps, self.record_outputs, self.water_storage,
-                 self.water_flux, self.crop_growth, self.water_stress, self.final)
+                 self.water_flux, self.crop_growth, self.water_stress, self.final, self.rz_cache)
 
     def run_schedules(self, schedules: np.ndarray) -> None:
         """Run every season to its end, with schedules[b, t] mm on day t of the simulation (the
@@ -643,7 +650,7 @@ class SeasonBatch:
                        np.ascontiguousarray(schedules, np.float64), self.prof, self.soil,
                        self.field_season, self.field_fallow, self.irr, self.co2,
                        self.evap_time_steps, self.water_storage, self.water_flux, self.crop_growth,
-                       self.water_stress, self.final)
+                       self.water_stress, self.final, self.rz_cache)
 
     def state_of(self, b: int) -> dict[str, np.ndarray]:
         """Every number of the state of season b, as the fork's state fields."""

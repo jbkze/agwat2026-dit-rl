@@ -108,3 +108,57 @@ def root_zone_dynamic(static, prof, th):
 def root_zone_water(prof, z_root, th, z_top, zmin, aer):
     """The fork's root_zone_water, from the two parts."""
     return root_zone_dynamic(root_zone_static(prof, z_root, z_top, zmin, aer), prof, th)
+
+
+# Layout of a season's row in SeasonBatch.rz_cache: the key (root depth, Zmin, Aer, top soil
+# depth), then the static part, then the cumulative depths it was computed for.
+_TOP, _N, _COMP_TOP, _VALUES = 4, 5, 6, 7
+_N_VALUES = 9
+
+
+def cache_width(n_comp: int) -> int:
+    """Length of a row of SeasonBatch.rz_cache for a profile of n_comp compartments."""
+    return _VALUES + _N_VALUES + 3 * n_comp
+
+
+@njit(cache=True)
+def root_zone_static_cached(prof, z_root, z_top, zmin, aer, row):
+    """root_zone_static, kept in `row` from one day to the next. The static part depends only on
+    the root depth rounded to centimetres, the profile (whose cumulative depths the runoff may
+    cap once) and three crop and soil constants, so it is computed again only when one of them
+    changed; the values it returns are the same bits either way."""
+    n_comp = prof.dzsum.shape[0]
+    at_dzsum = _VALUES + _N_VALUES
+    at_f = at_dzsum + n_comp
+    at_ft = at_f + n_comp
+    rootdepth = round(np.maximum(z_root, zmin), 2)
+    same = row[0] == rootdepth and row[1] == zmin and row[2] == aer and row[3] == z_top
+    if same:
+        for i in range(n_comp):
+            if row[at_dzsum + i] != prof.dzsum[i]:
+                same = False
+                break
+    if not same:
+        (depth, factors, wr_fc, taw_rz, th_rz_s, th_rz_fc, th_rz_wp, th_rz_dry, th_rz_aer, top,
+         comp_top, factors_top, wr_fc_zt, taw_zt) = root_zone_static(prof, z_root, z_top, zmin,
+                                                                     aer)
+        row[0] = depth
+        row[1] = zmin
+        row[2] = aer
+        row[3] = z_top
+        row[_TOP] = 1.0 if top else 0.0
+        row[_N] = factors.shape[0]
+        row[_COMP_TOP] = comp_top
+        values = (wr_fc, taw_rz, th_rz_s, th_rz_fc, th_rz_wp, th_rz_dry, th_rz_aer, wr_fc_zt,
+                  taw_zt)
+        for i in range(_N_VALUES):
+            row[_VALUES + i] = values[i]
+        for i in range(n_comp):
+            row[at_dzsum + i] = prof.dzsum[i]
+            row[at_ft + i] = factors_top[i]
+        for i in range(factors.shape[0]):
+            row[at_f + i] = factors[i]
+    v = _VALUES
+    return (row[0], row[at_f:at_f + int(row[_N])], row[v], row[v + 1], row[v + 2], row[v + 3],
+            row[v + 4], row[v + 5], row[v + 6], row[_TOP] == 1.0, int(row[_COMP_TOP]),
+            row[at_ft:at_ft + n_comp], row[v + 7], row[v + 8])

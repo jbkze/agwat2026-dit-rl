@@ -272,7 +272,8 @@ class BatchEnv:
                 self.year_of_row, dst, src, self.interval, b.state, b.crop, b.weather,
                 b.in_window, b.harvest_today, b.last_day, b.t_now, b.finished, b.prof, b.soil,
                 b.field_season, b.field_fallow, b.irr, b.co2, b.evap_time_steps, b.water_storage,
-                b.water_flux, b.crop_growth, b.water_stress, b.final, b.day_of_month, b.month,
+                b.water_flux, b.crop_growth, b.water_stress, b.final, b.rz_cache, b.day_of_month,
+                b.month,
                 self.codes, self.scale_mean, self.scale_std, self.scaled, self.obs)
         return self._args
 
@@ -283,7 +284,7 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
              dst_rows, src_rows, interval, state, crop, weather, in_window, harvest_today,
              last_day, t_now, finished, prof, soil, field_season, field_fallow, irr, co2,
              evap_time_steps, water_storage, water_flux, crop_growth, water_stress, final,
-             day_of_month, month, codes, scale_mean, scale_std, scaled, obs,
+             rz_cache, day_of_month, month, codes, scale_mean, scale_std, scaled, obs,
              reward, done, ended_year, ended_yield, ended_irrigation, ended_dead):
     """BatchEnv.step for the proposed depths (mm), compiled: budget handling, the days of the
     decision interval, rewards, the restart of finished seasons (random numbers from `rng` in the
@@ -308,7 +309,7 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
         advance_season(b, state, crop, weather, in_window, harvest_today, last_day, t_now,
                        finished, applied, interval, prof, soil, field_season, field_fallow, irr,
                        co2, evap_time_steps, False, water_storage, water_flux, crop_growth,
-                       water_stress, final)
+                       water_stress, final, rz_cache)
     crop_price, water_price, fixed = prices[0], prices[1], prices[2]
     n_done = 0
     for b in range(n):
