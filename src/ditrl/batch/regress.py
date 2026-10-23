@@ -2,12 +2,13 @@
 
 `record` trains a few small groups that cover what the ablation varies (budget handling, reward, its weight, a penalty, a budget list, observation scaling, two environments per agent, a continuous action, agents that stop early) and stores everything a training produces: the blocks of the stopping rule, the learning curve, the test and validation seasons and the final parameters and optimizer state. `compare` trains the same groups with the current code and reports every value that is not identical. As with `ditrl golden`, equality is exact.
 
-The references hold for the machine that recorded them: the crop model and BLAS give the same bits on one machine only.
+The references hold for the machine that recorded them: the crop model and BLAS give the same bits on one machine only. They also hold for one math thread only, as the command line sets it (`OMP_NUM_THREADS` and the others = 1): BLAS and torch give other bits with more threads, so `record` and `compare` refuse to run otherwise.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -61,6 +62,16 @@ def _groups(plan: Plan) -> dict:
     }
 
 
+THREAD_VARIABLES = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
+
+
+def _check_threads() -> None:
+    wrong = [v for v in THREAD_VARIABLES if os.environ.get(v) != "1"]
+    if wrong:
+        raise SystemExit(f"{', '.join(wrong)} must be 1, as `ditrl batch regress` sets them: "
+                         "BLAS and torch give other bits with more threads")
+
+
 def _train(site, group, jobs) -> tuple[list, dict]:
     keep = {}
     out = train_group(StartStates(site), group, jobs, seed=7, log=lambda *a: None, keep=keep)
@@ -89,6 +100,7 @@ def _exact(value):
 
 
 def record(plan: Plan) -> None:
+    _check_threads()
     DIR.mkdir(parents=True, exist_ok=True)
     for name, (site, group, jobs) in _groups(plan).items():
         t = time.perf_counter()
@@ -113,6 +125,7 @@ def _differences(a, b, path="") -> list[str]:
 
 
 def compare(plan: Plan) -> bool:
+    _check_threads()
     ok = True
     for name, (site, group, jobs) in _groups(plan).items():
         t = time.perf_counter()
@@ -130,10 +143,3 @@ def compare(plan: Plan) -> bool:
     return ok
 
 
-if __name__ == "__main__":
-    import sys
-    plan = Plan.load()
-    if sys.argv[1] == "record":
-        record(plan)
-    else:
-        raise SystemExit(0 if compare(plan) else 1)
