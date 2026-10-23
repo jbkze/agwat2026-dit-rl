@@ -71,14 +71,19 @@ def _decode(rows, interval, first_day, depths):
 
 
 class DecodedYields:
-    """A yield model that evaluates schedules after `decode`."""
+    """A yield model that evaluates schedules after `decode`, through the compiled model's
+    `evaluate_decisions` with a cache of season states of its own."""
 
     def __init__(self, model, interval: int, first_day: int, depths):
+        from ditrl.getoptis import StateCache
         self.model, self.interval, self.first_day = model, interval, first_day
         self.depths = np.asarray(depths, float)
+        self.cache = StateCache()
 
     def evaluate_many(self, rows: np.ndarray) -> np.ndarray:
-        return self.model.evaluate_many(decode(rows, self.interval, self.first_day, self.depths))
+        decoded = decode(rows, self.interval, self.first_day, self.depths)
+        return self.model.evaluate_decisions(decoded[:, self.first_day::self.interval],
+                                             self.first_day, self.interval, self.cache)
 
 
 def _model(plan: Plan, context: str, year: int):

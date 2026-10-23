@@ -662,7 +662,13 @@ class CompiledYields:
     same per-event cap (`MaxIrr`, 25 mm by default) instead of method 3: both compute
     min(MaxIrr, depth of the day). Every season starts from the model's initial state, before its
     first day, so that the schedule applies from the first day on. The yields are identical to
-    AquaCropYields bit for bit on the same machine (`ditrl getoptis check`)."""
+    AquaCropYields bit for bit on the same machine (`ditrl getoptis check`).
+
+    Work that a schedule shares with one simulated before is not repeated: up to its first
+    irrigated day every schedule follows the season without irrigation, whose state before each
+    day is kept, and `evaluate_decisions` continues schedules made of decisions from the stored
+    state after their longest known first decisions. The daily step is deterministic, so a
+    season continued from a copy of its state ends exactly as one run from its start."""
 
     def __init__(self, years: Sequence[int] = range(1982, 2018), soil: str = "Sand",
                  crop: str = "Maize", start: str = "05/01", end: str = "11/09",
@@ -692,21 +698,179 @@ class CompiledYields:
             return model
 
         self.starts = StartStates(site, models=initialized)
-        self.table = self.starts.table(self.years)
+        self._batch = None
+        self.rainfed = self._rainfed()
+
+    def _seasons(self, rows: int):
+        """A batch of at least `rows` seasons, row r in year r % years (kept between calls), and
+        its state records as raw bytes."""
+        n_years = len(self.years)
+        if self._batch is None or len(self._batch.state) < rows:
+            size = max(rows, 2 * len(self._batch.state) if self._batch else 0)
+            size = -(-size // n_years) * n_years
+            self._batch = self.starts.batch([self.years[r % n_years] for r in range(size)])
+        return self._batch, _raw(self._batch.state)
+
+    def _rainfed(self) -> SeasonStates:
+        """The state of every year's season before each day, without irrigation: entry
+        [year, day] (the last one repeats the finished season)."""
+        n_years = len(self.years)
+        batch, raw = self._seasons(n_years)
+        days = []
+        while True:
+            days.append(SeasonStates.of(batch, raw, np.arange(n_years)))
+            if batch.finished[:n_years].all():
+                break
+            batch.advance(np.zeros(len(batch.state)), 1)
+        return SeasonStates.stack(days, axis=1)
+
+    def _start(self, n: int, first_day: np.ndarray):
+        """The batch with n schedules x years seasons, each at the state before day first_day
+        (per schedule) of the season without irrigation; the rows after them are finished."""
+        n_years = len(self.years)
+        batch, raw = self._seasons(n * n_years)
+        day = np.minimum(np.repeat(first_day, n_years), self.rainfed.t_now.shape[1] - 1)
+        self.rainfed.take((np.tile(np.arange(n_years), n), day)).put(batch, raw,
+                                                                     np.arange(n * n_years))
+        batch.finished[n * n_years:] = True
+        return batch, raw
 
     def evaluate_many(self, depths_mm: np.ndarray) -> np.ndarray:
         """Yields [n schedules, years] for daily depths [n, days] from the start date."""
-        from ditrl.compiled.season import StartStates
-        depths_mm = np.atleast_2d(np.asarray(depths_mm, dtype=float))
+        depths_mm = np.ascontiguousarray(np.atleast_2d(depths_mm), dtype=float)
         n, n_years = len(depths_mm), len(self.years)
-        batch = self.starts.batch([self.years[0]] * (n * n_years))
-        rows = np.tile(np.arange(n_years), n)
-        StartStates.reset_rows(batch, np.arange(n * n_years), self.table, rows)
+        wet = depths_mm != 0
+        first = np.where(wet.any(axis=1), wet.argmax(axis=1), depths_mm.shape[1])
+        batch, _ = self._start(n, first)
+        # Rows after the n x years seasons are finished, so they never read their schedule row.
         batch.run_schedules(np.repeat(depths_mm, n_years, axis=0))
-        return batch.final[:, 0].reshape(n, n_years).copy()
+        return batch.final[:n * n_years, 0].reshape(n, n_years).copy()
+
+    def evaluate_decisions(self, decisions: np.ndarray, first_day: int, interval: int,
+                           cache: StateCache) -> np.ndarray:
+        """Yields [n schedules, years] of schedules that irrigate decisions[i, j] mm on day
+        first_day + j * interval and nothing on any other day. A season starts from the stored
+        state after its longest first decisions found in `cache`, runs one decision at a time
+        and stores the state after each decision it adds."""
+        decisions = np.ascontiguousarray(np.atleast_2d(decisions), dtype=float)
+        n, n_decisions = decisions.shape
+        n_years = len(self.years)
+        m = n * n_years
+        batch, raw = self._start(n, np.full(n, first_day))
+        keys = [(y, first_day, interval, decisions[i].tobytes())
+                for i in range(n) for y in range(n_years)]
+        start = np.zeros(m, np.int64)   # decisions already behind the stored state
+        slots = np.full(m, -1)
+        for r, (y, f, iv, key) in enumerate(keys):
+            for j in range(n_decisions, 0, -1):
+                slot = cache.find((y, f, iv, key[:8 * j]))
+                if slot >= 0:
+                    start[r], slots[r] = j, slot
+                    break
+        rows = np.arange(m)
+        waiting = rows[start > 0]
+        found = cache.states.take(slots[waiting]) if len(waiting) else None  # copies: storing
+        at = np.full(m, -1)                                                   # may evict them
+        at[waiting] = np.arange(len(waiting))
+        batch.finished[waiting] = True   # until their own decision comes up
+        depth = np.zeros(len(batch.state))
+        for j in range(n_decisions + 1):
+            joining = rows[start == j]
+            if j > 0 and len(joining):
+                found.take(at[joining]).put(batch, raw, joining)
+            if j == n_decisions:
+                break
+            depth[:m] = np.repeat(decisions[:, j], n_years)
+            batch.advance(depth, interval)
+            new = {}
+            for r in rows[start <= j]:
+                key = (*keys[r][:3], keys[r][3][:8 * (j + 1)])
+                if key not in new and not cache.has(key):
+                    new[key] = r
+            if new:
+                cache.store(list(new), SeasonStates.of(batch, raw, np.fromiter(new.values(), int)))
+        batch.advance(np.zeros(len(batch.state)), _REST_OF_SEASON)
+        return batch.final[:m, 0].reshape(n, n_years).copy()
 
     def __call__(self, depths_mm: np.ndarray) -> np.ndarray:
         return self.evaluate_many(depths_mm[None])[0]
+
+
+_REST_OF_SEASON = 10**6   # days for SeasonBatch.advance: every season finishes before
+
+
+def _raw(records: np.ndarray) -> np.ndarray:
+    """A structured array as one row of bytes per record (plain copies, no field-wise casts)."""
+    return records.view(np.uint8).reshape(len(records), -1)
+
+
+@dataclass
+class SeasonStates:
+    """Everything that continues a season of a SeasonBatch: the state record (as bytes), the day,
+    the finished flag and the final values."""
+
+    state: np.ndarray
+    t_now: np.ndarray
+    finished: np.ndarray
+    final: np.ndarray
+
+    @classmethod
+    def of(cls, batch, raw: np.ndarray, rows: np.ndarray) -> SeasonStates:
+        return cls(raw[rows], batch.t_now[rows], batch.finished[rows], batch.final[rows])
+
+    @classmethod
+    def stack(cls, parts: list[SeasonStates], axis: int) -> SeasonStates:
+        return cls(*(np.stack([getattr(p, f) for p in parts], axis=axis)
+                     for f in ("state", "t_now", "finished", "final")))
+
+    def take(self, index) -> SeasonStates:
+        return SeasonStates(self.state[index], self.t_now[index], self.finished[index],
+                            self.final[index])
+
+    def put(self, batch, raw: np.ndarray, rows: np.ndarray) -> None:
+        raw[rows] = self.state
+        batch.t_now[rows] = self.t_now
+        batch.finished[rows] = self.finished
+        batch.final[rows] = self.final
+
+
+class StateCache:
+    """Season states by key, the `size` most recently used ones (CompiledYields.evaluate_decisions)."""
+
+    def __init__(self, size: int = 100_000) -> None:
+        from collections import OrderedDict
+        self.size = size
+        self.slots: OrderedDict = OrderedDict()
+        self.states: SeasonStates | None = None
+
+    def find(self, key) -> int:
+        slot = self.slots.get(key, -1)
+        if slot >= 0:
+            self.slots.move_to_end(key)
+        return slot
+
+    def has(self, key) -> bool:
+        return key in self.slots
+
+    def store(self, keys: list, states: SeasonStates) -> None:
+        if self.states is None:
+            self.states = SeasonStates(
+                np.empty((self.size, states.state.shape[1]), np.uint8),
+                np.empty(self.size, states.t_now.dtype), np.empty(self.size, bool),
+                np.empty((self.size, states.final.shape[1])))
+        slots = []
+        for key in keys:   # keys that are not stored yet
+            if len(self.slots) < self.size:
+                slot = len(self.slots)
+            else:
+                _, slot = self.slots.popitem(last=False)
+            self.slots[key] = slot
+            slots.append(slot)
+        slots = np.asarray(slots)
+        self.states.state[slots] = states.state
+        self.states.t_now[slots] = states.t_now
+        self.states.finished[slots] = states.finished
+        self.states.final[slots] = states.final
 
 
 def _run_chunk(model_kwargs: dict, settings: list[Settings], seeds: list[int]) -> list[Result]:
