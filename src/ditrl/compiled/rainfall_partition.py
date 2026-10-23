@@ -35,18 +35,22 @@ def rainfall_partition(precipitation, th, day_submerged, sr_inhb, bunds, z_bund,
         day_submerged = 0
         cn = soil_cn * (1 + (cn_adj_pct / 100))
         if adj_cn == 1:
-            # bounds of the curve number for dry and wet soil (round: half to even, as CPython)
+            # bounds of the curve number for dry and wet soil (round: half to even, as CPython);
+            # the fork computes each power and the constant 1e-14 twice, with the same result
+            e_14 = np.exp(-14 * np.log(10))
+            cn_2 = c_pow(cn, 2.0)
+            cn_3 = c_pow(cn, 3.0)
             cn_bot = round(
-                1.4 * (np.exp(-14 * np.log(10)))
+                1.4 * e_14
                 + (0.507 * cn)
-                - (0.00374 * c_pow(cn, 2.0))
-                + (0.0000867 * c_pow(cn, 3.0))
+                - (0.00374 * cn_2)
+                + (0.0000867 * cn_3)
             )
             cn_top = round(
-                5.6 * (np.exp(-14 * np.log(10)))
+                5.6 * e_14
                 + (2.33 * cn)
-                - (0.0209 * c_pow(cn, 2.0))
-                + (0.000076 * c_pow(cn, 3.0))
+                - (0.0209 * cn_2)
+                + (0.000076 * cn_3)
             )
             # compartments that cover the depth of top soil used to adjust the curve number
             n_deeper = 0
@@ -59,25 +63,22 @@ def rainfall_partition(precipitation, th, day_submerged, sr_inhb, bunds, z_bund,
                 comp_sto = n_comp - n_deeper
             comp_sto += 1
 
-            # weighting factor of each compartment
+            # weighting factor of each compartment and relative wetness of the top soil, in one
+            # loop: the fork computes all weights first, but no weight depends on the wetness
             xx = 0.0
-            wrel = np.zeros(comp_sto)
+            wet_top = 0.0
             for ii in range(comp_sto):
                 if dzsum[ii] > z_cn:
                     dzsum[ii] = z_cn
                 wx = 1.016 * (1 - np.exp(-4.16 * (dzsum[ii] / z_cn)))
-                wrel[ii] = wx - xx
-                if wrel[ii] < 0:
-                    wrel[ii] = 0.0
-                elif wrel[ii] > 1:
-                    wrel[ii] = 1.0
+                wrel = wx - xx
+                if wrel < 0:
+                    wrel = 0.0
+                elif wrel > 1:
+                    wrel = 1.0
                 xx = wx
-
-            # relative wetness of the top soil
-            wet_top = 0.0
-            for ii in range(comp_sto):
                 th_ii = th[ii] if th[ii] > th_wp[ii] else th_wp[ii]  # Python's max(th_wp, th)
-                wet_top = wet_top + (wrel[ii] * ((th_ii - th_wp[ii]) / (th_fc[ii] - th_wp[ii])))
+                wet_top = wet_top + (wrel * ((th_ii - th_wp[ii]) / (th_fc[ii] - th_wp[ii])))
             if wet_top > 1:
                 wet_top = 1.0
             elif wet_top < 0:
