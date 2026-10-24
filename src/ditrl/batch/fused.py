@@ -360,6 +360,18 @@ def advantages(rewards, values, dones, last_values, gamma, gamma_lam, adv, ret):
                 ret[a, t * envs + e] = last + values[t, a, e]
 
 
+def _gpu_for(agents, n):
+    """ditrl.batch.gpu's update where it gives this update's bits: a GPU, the C library's tanh,
+    exp and log rebuilt (FASTMATH), and the shapes its kernels are written for."""
+    from ditrl.batch import gpu
+    cfg = agents.cfg
+    if not (FASTMATH and tuple(cfg.net_arch) == (gpu.HIDDEN, gpu.HIDDEN)
+            and cfg.batch_size == gpu.BS and n % gpu.BS == 0
+            and agents.pi_layout.sizes[0] <= gpu.HIDDEN and agents.pi_layout.sizes[-1] <= 16):
+        return None
+    return gpu.gpu_update()
+
+
 class FusedAgents:
     """ditrl.batch.ppo.Agents with the compiled update: the same initialization and sampling
     (torch reads the flat parameter rows through views), `update` runs `update` above."""
@@ -439,6 +451,14 @@ class FusedAgents:
             actions_c = np.zeros((n_agents, 1, 1), np.float32)
         has_masks = "masks" in rollout
         masks = rollout["masks"].numpy() if has_masks else np.zeros((n_agents, 1, 1), np.bool_)
+        gpu = _gpu_for(self, n)
+        if gpu is not None:
+            gpu.update(self, obs, actions_d, actions_c,
+                       np.ascontiguousarray(rollout["log_probs"].numpy(), np.float32),
+                       np.ascontiguousarray(rollout["advantages"].numpy(), np.float32),
+                       np.ascontiguousarray(rollout["returns"].numpy(), np.float32), masks,
+                       has_masks, orders, np.asarray(active))
+            return {}
         update(self.pi_flat, self.vf_flat, self.log_std, self.pi_layout.sizes,
                self.pi_layout.offsets, self.vf_layout.sizes, self.vf_layout.offsets,
                self.m_pi, self.v_pi, self.m_vf, self.v_vf, self.m_ls, self.v_ls, self.adam_steps,

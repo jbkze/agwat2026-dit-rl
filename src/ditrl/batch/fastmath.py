@@ -1,15 +1,17 @@
-"""Bit-exact, inlinable float32 tanh and exp for numba.
+"""Bit-exact, inlinable float32 tanh, exp and log for numba.
 
-Inside numba, np.tanh and np.exp on a float32 call the C library's tanhf and expf. On Windows that
-is ucrtbase.dll, an opaque call of about 7 ns that LLVM can neither inline nor vectorize. Training must
-stay bit for bit the same, so a faster version has to return the same bits as the library for every
-one of the 2^32 inputs.
+Inside numba, np.tanh, np.exp and np.log on a float32 call the C library's tanhf, expf and logf. On
+Windows that is ucrtbase.dll, an opaque call of about 7 ns that LLVM can neither inline nor vectorize.
+Training must stay bit for bit the same, so a faster version has to return the same bits as the
+library for every one of the 2^32 inputs.
 
-Neither library function is correctly rounded, so computing an accurate value and rounding it does
-not reproduce them: tanhf rounds the wrong way for about 4.3 million inputs (errors up to 1.24 ulp,
-because it computes in float32), and expf for about 23 thousand (it computes in float64 with a
-cubic, so only results very close to a rounding midpoint go wrong). Instead this module repeats, operation by operation, the code
-path that ucrtbase 10.0.26100 takes on a CPU with FMA, read from its machine code:
+None of the library functions is correctly rounded, so computing an accurate value and rounding it
+does not reproduce them: tanhf rounds the wrong way for about 4.3 million inputs (errors up to 1.24
+ulp, because it computes in float32), expf for about 23 thousand (it computes in float64 with a
+cubic, so only results very close to a rounding midpoint go wrong), and logf for about 211 thousand
+(it computes in float32, with the leading terms split in a high and a low part). Instead this module
+repeats, operation by operation, the code path that ucrtbase 10.0.26100 takes on a CPU with FMA, read
+from its machine code:
 
 - tanhf works in float32 throughout. Below 2^-13 it returns x. Up to 1 it returns
   x + x^3 P(x^2) / Q(x^2), with one rational for |x| < 0.9 and another for 0.9 <= |x| <= 1. Up to 10 it
@@ -18,14 +20,24 @@ path that ucrtbase 10.0.26100 takes on a CPU with FMA, read from its machine cod
 - expf works in float64: x * 64/ln2 rounded to an integer n, a remainder r, a cubic for exp(r) - 1, a
   64-entry table of 2^(j/64), and one rounding to float32 at the end. Results beyond the float32 range
   are inf or 0.
+- logf works in float32. Denormal inputs are first scaled to normal numbers. For |x - 1| < 1/16 it
+  returns 2 atanh(u / (2 + u)), u = x - 1, as v + v^3 (1/12 + v^2/80) with v = 2u / (2 + u).
+  Otherwise it writes x = 2^e * 2f with f in [1/2, 1), rounds f to the nearest point c of the grid
+  1/2 + j/256 (j = 0..128), and adds e ln2 and log(2c), both split in a high and a low part (the
+  latter from a 129-entry table), to log(1 - r) ~ -(r + r^2/2 + r^3/3) with r = (c - f) / c, 1/c
+  coming from a second table. 0 gives -inf, a negative input or -inf the NaN 0xFFC00000, a NaN input
+  itself made quiet, with its sign and payload.
 
 The same float32 or float64 operations in the same order, with fused multiply-adds where the library
 uses them, give the same bits. All the branches of the library are computed and selected instead of
-jumped to, so a loop over an array can be vectorized (tanh32_into, exp32_into and tanh32_array are
-such loops, and tanh32 or exp32 inside a simple loop of the caller's vectorize too). Another C library (glibc on Linux, a ucrtbase
+jumped to, so a loop over an array can be vectorized (tanh32_into, exp32_into, log32_into and
+tanh32_array are such loops, and tanh32, exp32 or log32 inside a simple loop of the caller's
+vectorize too). Another C library (glibc on Linux, a ucrtbase
 of another version, a CPU without FMA, where ucrtbase takes a different path) can round differently;
-`verify()` compares both functions with the library over all 2^32 inputs and must report 0 mismatches
-before the functions replace np.tanh and np.exp on that machine.
+`verify()` and `verify_log()` compare the functions with the library over all 2^32 inputs and must
+report 0 mismatches before the functions replace np.tanh, np.exp and np.log on that machine.
+
+fastmath.cl holds the same three functions in OpenCL C, operation by operation, for the GPU.
 """
 import numpy as np
 from llvmlite import binding as llvm_binding
@@ -89,6 +101,21 @@ def _bits_f64(typingctx, u):
     def codegen(context, builder, sig, args):
         return builder.bitcast(args[0], ir.DoubleType())
     return types.float64(u), codegen
+
+
+@intrinsic
+def _take(typingctx, arr, j):
+    """arr[j] for a 1-D float32 array and a uint32 index, addressed with the 32-bit index itself.
+    numba widens an index to 64 bits, and a vectorized loop then gathers 8 lanes per instruction
+    instead of 16; no bounds check."""
+    if not (isinstance(arr, types.Array) and arr.ndim == 1 and arr.layout == "C"
+            and arr.dtype == types.float32 and j == types.uint32):
+        return None
+
+    def codegen(context, builder, sig, args):
+        a = context.make_array(sig.args[0])(context, builder, args[0])
+        return builder.load(builder.gep(a.data, [args[1]], inbounds=True))
+    return types.float32(arr, j), codegen
 
 
 def _f32(h):
@@ -235,6 +262,115 @@ def exp32(x):
     return res
 
 
+# logf constants, by bit pattern as stored in ucrtbase: ln2 in a high part (its last 12 bits zero)
+# and a low part, the series coefficients 1/3 and 1/2, and for |x - 1| < 1/16 the coefficients 1/12
+# and 1/80.
+_LN2_HI, _LN2_LO = _f32(0x3F317000), _f32(0x3805FDF4)
+_THIRD = _f32(0x3EAAAAAB)
+_TWELFTH, _EIGHTIETH = _f32(0x3DAAAAAB), _f32(0x3C4CCCCD)
+_SIXTEENTH = _f32(0x3D800000)
+# For c = 1/2 + j/256, j = 0..128: 1/c, and log(2c) in a high part (last 12 bits zero) and a low part.
+_LOG_INV = np.array([
+    0x40000000, 0x3FFE03F8, 0x3FFC0FC1, 0x3FFA232D, 0x3FF83E10, 0x3FF6603E, 0x3FF4898D, 0x3FF2B9D6,
+    0x3FF0F0F1, 0x3FEF2EB7, 0x3FED7304, 0x3FEBBDB3, 0x3FEA0EA1, 0x3FE865AC, 0x3FE6C2B4, 0x3FE52598,
+    0x3FE38E39, 0x3FE1FC78, 0x3FE07038, 0x3FDEE95C, 0x3FDD67C9, 0x3FDBEB62, 0x3FDA740E, 0x3FD901B2,
+    0x3FD79436, 0x3FD62B81, 0x3FD4C77B, 0x3FD3680D, 0x3FD20D21, 0x3FD0B6A0, 0x3FCF6475, 0x3FCE168A,
+    0x3FCCCCCD, 0x3FCB8728, 0x3FCA4588, 0x3FC907DA, 0x3FC7CE0C, 0x3FC6980C, 0x3FC565C8, 0x3FC43730,
+    0x3FC30C31, 0x3FC1E4BC, 0x3FC0C0C1, 0x3FBFA030, 0x3FBE82FA, 0x3FBD6910, 0x3FBC5264, 0x3FBB3EE7,
+    0x3FBA2E8C, 0x3FB92144, 0x3FB81703, 0x3FB70FBB, 0x3FB60B61, 0x3FB509E7, 0x3FB40B41, 0x3FB30F63,
+    0x3FB21643, 0x3FB11FD4, 0x3FB02C0B, 0x3FAF3ADE, 0x3FAE4C41, 0x3FAD602B, 0x3FAC7692, 0x3FAB8F6A,
+    0x3FAAAAAB, 0x3FA9C84A, 0x3FA8E83F, 0x3FA80A81, 0x3FA72F05, 0x3FA655C4, 0x3FA57EB5, 0x3FA4A9CF,
+    0x3FA3D70A, 0x3FA3065E, 0x3FA237C3, 0x3FA16B31, 0x3FA0A0A1, 0x3F9FD80A, 0x3F9F1166, 0x3F9E4CAD,
+    0x3F9D89D9, 0x3F9CC8E1, 0x3F9C09C1, 0x3F9B4C70, 0x3F9A90E8, 0x3F99D723, 0x3F991F1A, 0x3F9868C8,
+    0x3F97B426, 0x3F97012E, 0x3F964FDA, 0x3F95A025, 0x3F94F209, 0x3F944581, 0x3F939A86, 0x3F92F114,
+    0x3F924925, 0x3F91A2B4, 0x3F90FDBC, 0x3F905A38, 0x3F8FB824, 0x3F8F177A, 0x3F8E7835, 0x3F8DDA52,
+    0x3F8D3DCB, 0x3F8CA29C, 0x3F8C08C1, 0x3F8B7034, 0x3F8AD8F3, 0x3F8A42F8, 0x3F89AE41, 0x3F891AC7,
+    0x3F888889, 0x3F87F781, 0x3F8767AB, 0x3F86D905, 0x3F864B8A, 0x3F85BF37, 0x3F853408, 0x3F84A9FA,
+    0x3F842108, 0x3F839930, 0x3F83126F, 0x3F828CC0, 0x3F820821, 0x3F81848E, 0x3F810204, 0x3F808081,
+    0x3F800000,
+], np.uint32).view(np.float32)
+_LOG_HI = np.array([
+    0x00000000, 0x3BFF0000, 0x3C7E0000, 0x3CBDC000, 0x3CFC1000, 0x3D1CF000, 0x3D3BA000, 0x3D5A1000,
+    0x3D785000, 0x3D8B2000, 0x3D9A0000, 0x3DA8D000, 0x3DB78000, 0x3DC61000, 0x3DD49000, 0x3DE2F000,
+    0x3DF13000, 0x3DFF6000, 0x3E06B000, 0x3E0DB000, 0x3E14A000, 0x3E1B8000, 0x3E226000, 0x3E293000,
+    0x3E2FF000, 0x3E36B000, 0x3E3D5000, 0x3E43F000, 0x3E4A9000, 0x3E511000, 0x3E579000, 0x3E5E1000,
+    0x3E647000, 0x3E6AE000, 0x3E713000, 0x3E778000, 0x3E7DC000, 0x3E820000, 0x3E851000, 0x3E882000,
+    0x3E8B3000, 0x3E8E4000, 0x3E914000, 0x3E944000, 0x3E974000, 0x3E9A3000, 0x3E9D3000, 0x3EA02000,
+    0x3EA30000, 0x3EA5F000, 0x3EA8D000, 0x3EABB000, 0x3EAE8000, 0x3EB16000, 0x3EB43000, 0x3EB70000,
+    0x3EB9C000, 0x3EBC9000, 0x3EBF5000, 0x3EC21000, 0x3EC4D000, 0x3EC78000, 0x3ECA3000, 0x3ECCE000,
+    0x3ECF9000, 0x3ED24000, 0x3ED4E000, 0x3ED78000, 0x3EDA2000, 0x3EDCC000, 0x3EDF5000, 0x3EE1E000,
+    0x3EE47000, 0x3EE70000, 0x3EE99000, 0x3EEC1000, 0x3EEEA000, 0x3EF12000, 0x3EF3A000, 0x3EF61000,
+    0x3EF89000, 0x3EFB0000, 0x3EFD7000, 0x3EFFE000, 0x3F012000, 0x3F025000, 0x3F039000, 0x3F04C000,
+    0x3F05F000, 0x3F072000, 0x3F084000, 0x3F097000, 0x3F0AA000, 0x3F0BC000, 0x3F0CF000, 0x3F0E1000,
+    0x3F0F4000, 0x3F106000, 0x3F118000, 0x3F12A000, 0x3F13C000, 0x3F14E000, 0x3F160000, 0x3F172000,
+    0x3F183000, 0x3F195000, 0x3F1A7000, 0x3F1B8000, 0x3F1C9000, 0x3F1DB000, 0x3F1EC000, 0x3F1FD000,
+    0x3F20E000, 0x3F21F000, 0x3F230000, 0x3F241000, 0x3F252000, 0x3F263000, 0x3F273000, 0x3F284000,
+    0x3F295000, 0x3F2A5000, 0x3F2B5000, 0x3F2C6000, 0x3F2D6000, 0x3F2E6000, 0x3F2F7000, 0x3F307000,
+    0x3F317000,
+], np.uint32).view(np.float32)
+_LOG_LO = np.array([
+    0x00000000, 0x3429AC41, 0x35A8B0FC, 0x368D83EA, 0x361B0E78, 0x3687B9FE, 0x3631EC65, 0x36DD7119,
+    0x35C30045, 0x379B7751, 0x37EBCB0D, 0x37839F83, 0x37528AE5, 0x37A2EB18, 0x36DA7495, 0x36A91EB7,
+    0x3783B715, 0x371131DB, 0x383F3E68, 0x38156A97, 0x38297C0F, 0x387E100F, 0x3815B665, 0x37E5E3A1,
+    0x38183853, 0x35FE719D, 0x38448108, 0x38503290, 0x373539E8, 0x385E0FF1, 0x3864A740, 0x3786742D,
+    0x387BE3CD, 0x3685AD3E, 0x3803B715, 0x37ADCBDC, 0x380C36AF, 0x371652D3, 0x38927139, 0x38C5FCD7,
+    0x38AE55D5, 0x3818C169, 0x38A0FDE7, 0x38AD09EF, 0x3862BAE1, 0x38EECD4C, 0x3798AAD2, 0x37421A1A,
+    0x38C5E10E, 0x37BF2AEE, 0x382D872D, 0x37EE2E8A, 0x38DEDFAC, 0x3802F2B9, 0x38481E9B, 0x380EAA2B,
+    0x38EBFB5D, 0x38255FDD, 0x38783B82, 0x3851DA1E, 0x374E1B05, 0x388F439B, 0x38CA0E10, 0x38CAC08B,
+    0x3891F65F, 0x378121CB, 0x386C9A9A, 0x38949923, 0x38777BCC, 0x37B12D26, 0x38A6CED3, 0x38EBD3E6,
+    0x38FBE3CD, 0x38D785C2, 0x387E7E00, 0x38F392C5, 0x37D40983, 0x38081A7C, 0x3784C3AD, 0x38CCE923,
+    0x380F5FAF, 0x3891FD38, 0x38AC47BC, 0x3897042B, 0x392952D2, 0x396FCED4, 0x37F97073, 0x385E9EAE,
+    0x3865C84A, 0x38130BA3, 0x3979CF16, 0x3938CAC9, 0x38C3D2F4, 0x39755DEC, 0x38E6B467, 0x395C0FB8,
+    0x383EBCE0, 0x38DCD192, 0x39186BDF, 0x392DE74C, 0x392F0944, 0x391BFF61, 0x38E9ED44, 0x38686DC8,
+    0x396B99A7, 0x39099C89, 0x37A27673, 0x390BDAA3, 0x397069AB, 0x388449FF, 0x39013538, 0x392DC268,
+    0x3947F423, 0x394FF17C, 0x3945E10E, 0x3929E8F5, 0x38F85DB0, 0x38735F99, 0x396C08DB, 0x3909E600,
+    0x37B4996F, 0x391233CC, 0x397CEAD9, 0x38ADB5CD, 0x3920261A, 0x3958EE36, 0x35AA4905, 0x37CBD11E,
+    0x3805FDF4,
+], np.uint32).view(np.float32)
+
+
+@njit(cache=True, inline="always")
+def log32(x):
+    """np.log of a float32, bit for bit as ucrtbase's logf computes it."""
+    bits = _f32_bits(x)
+    abits = np.uint32(bits & np.uint32(0x7FFFFFFF))
+    mant = np.uint32(abits & np.uint32(0x007FFFFF))
+    e = np.float32(np.int32(abits >> np.uint32(23)) - np.int32(127))
+    # denormals: 1.m - 1 is x * 2^126 exactly, a normal number, whose exponent is 126 too large
+    norm = _f32_bits(_bits_f32(np.uint32(mant | np.uint32(0x3F800000))) - _ONE)
+    if abits < np.uint32(0x00800000):
+        mant = np.uint32(norm & np.uint32(0x007FFFFF))
+        e = np.float32(np.int32(norm >> np.uint32(23)) - np.int32(253))
+
+    # x = 2^e * 2f with f in [1/2, 1), c the nearest point of the grid 1/2 + j/256 and
+    # r = (c - f) / c: log x = e ln2 + log(2c) + log(1 - r), log(1 - r) = -(r + r^2/2 + r^3/3)
+    j = np.uint32((mant >> np.uint32(16)) + ((mant >> np.uint32(15)) & np.uint32(1)))
+    f = _bits_f32(np.uint32(mant | np.uint32(0x3F000000)))
+    c = _bits_f32(np.uint32((j << np.uint32(16)) | np.uint32(0x3F000000)))
+    r = (c - f) * _take(_LOG_INV, j)
+    q = _fma(_fma(r, _THIRD, _HALF), r * r, r)
+    y_far = _fma(e, _LN2_HI, _take(_LOG_HI, j)) + (_fma(e, _LN2_LO, -q) + _take(_LOG_LO, j))
+
+    # |x - 1| < 1/16: log x = 2 atanh(u / (2 + u)) = v + v^3 (1/12 + v^2/80), with u = x - 1,
+    # s = u / (2 + u), v = 2s, and v written as u - u s
+    u = x - _ONE
+    s = _div(u, _TWO + u)
+    v = s + s
+    w = v * v
+    y_near = u + _fma(v * w, _fma(_EIGHTIETH, w, _TWELFTH), -(u * s))
+
+    y = y_near if abs(u) < _SIXTEENTH else y_far
+    if x == np.float32(0.0):  # also -0
+        y = np.float32(-np.inf)
+    if x < np.float32(0.0):  # also -inf: the negative quiet NaN
+        y = _bits_f32(np.uint32(0xFFC00000))
+    if bits == np.uint32(0x7F800000):
+        y = x
+    if abits > np.uint32(0x7F800000):  # NaN: the input, made quiet
+        y = _bits_f32(np.uint32(bits | np.uint32(0x00400000)))
+    return y
+
+
 # The loops live in functions of their own: numba optimizes each function before it is inlined
 # into a caller, and only on its own does this loop come out vectorized.
 @njit(cache=True)
@@ -249,6 +385,13 @@ def exp32_into(src, dst):
     """dst[i] = exp32(src[i]) for 1-D float32 arrays, in one loop that LLVM vectorizes."""
     for i in range(src.size):
         dst[i] = exp32(src[i])
+
+
+@njit(cache=True)
+def log32_into(src, dst):
+    """dst[i] = log32(src[i]) for 1-D float32 arrays, in one loop that LLVM vectorizes."""
+    for i in range(src.size):
+        dst[i] = log32(src[i])
 
 
 @njit(cache=True)
@@ -413,5 +556,29 @@ def verify():
     return int(bad[0]), int(bad[1])
 
 
+@njit(parallel=True, cache=True)
+def _log_mismatches():
+    """Inputs among all 2^32 for which log32, as array form or as scalar, differs from the library
+    in any bit, NaN results included."""
+    n_chunks = (1 << 32) // _CHUNK
+    bad = np.zeros(n_chunks, np.int64)
+    for c in prange(n_chunks):
+        x = (np.arange(_CHUNK, dtype=np.uint32) + np.uint32(c * _CHUNK)).view(np.float32)
+        y = np.empty_like(x)
+        log32_into(x, y)
+        for i in range(_CHUNK):
+            want = _f32_bits(np.log(x[i]))
+            if _f32_bits(y[i]) != want or _f32_bits(log32(x[i])) != want:
+                bad[c] += 1
+    return bad.sum()
+
+
+def verify_log():
+    """Compare log32 with numba's np.log on all 2^32 float32 bit patterns, in parallel and bit for
+    bit, so a NaN must carry the library's sign and payload. Returns the number of mismatches."""
+    return int(_log_mismatches())
+
+
 if __name__ == "__main__":
     print("mismatches (tanh, exp):", verify())
+    print("mismatches (log):", verify_log())
