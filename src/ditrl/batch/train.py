@@ -67,7 +67,7 @@ class Outcome:
 
 
 def _env(starts, group: Group, jobs: list[AgentJob], per_agent: int, years_of, *,
-         scale=None, seed=0, auto_reset=True, cache_size=150_000) -> BatchEnv:
+         scale=None, seed=0, auto_reset=True, cache_size=600_000) -> BatchEnv:
     rep = lambda values: [v for v in values for _ in range(per_agent)]   # noqa: E731
     return BatchEnv(starts, group.features, group.interval, rep([j.budgets for j in jobs]),
                     rep([j.constraint for j in jobs]), rep([j.reward for j in jobs]),

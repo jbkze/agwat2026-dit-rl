@@ -4,7 +4,7 @@
 
 A season that ends is started again at once from a random year of its own training years, and the step reports its final yield and water use, as a vectorized environment of stable-baselines3 does. With `auto_reset=False` a finished season stays finished, for evaluation on fixed years.
 
-The crop state of a season after k decisions depends only on its year and on the k depths applied so far, and seasons repeat such beginnings often (in training about a third of all decision intervals). `BatchEnv` therefore keeps the states it simulated in a tree: every year is a root, every applied depth leads to a child, and a decision interval that follows a known path copies the stored state instead of simulating its days again. The stored bytes are the ones the simulation wrote, so the results are the same; when the tree is full it is cleared and refills.
+The crop state of a season after k decisions depends only on its year and on the k depths applied so far, and seasons repeat such beginnings often (over a full training about three quarters of all decision intervals). `BatchEnv` therefore keeps a tree of beginnings: every year is a root and every applied depth leads to a child. A beginning seen for the first time only gets a number; when it comes again, the state the simulation left is stored, and from then on a decision interval that follows this path copies the stored state instead of simulating its days. The stored bytes are the ones the simulation wrote, so the results are the same. Most beginnings of the early, random part of a training never come again, so storing only repeated ones keeps the stored states for the paths that are actually reused. When the stored states fill their space they are dropped (the numbers stay), and when the numbers fill theirs the tree starts again.
 """
 
 from __future__ import annotations
@@ -134,7 +134,7 @@ class BatchEnv:
     def __init__(self, starts: StartStates, features: list[str], interval: int, budgets,
                  constraints, rewards, years, *, depths=None, max_depth=None, penalties=None,
                  dense_weights=None, scale=None, prices: dict | None = None, seed: int = 0,
-                 auto_reset: bool = True, cache_size: int = 150_000):
+                 auto_reset: bool = True, cache_size: int = 600_000):
         if (depths is None) == (max_depth is None):
             raise ValueError("set depths (discrete) or max_depth (continuous)")
         n = len(budgets)
@@ -190,13 +190,16 @@ class BatchEnv:
         self.year = np.zeros(n, np.int64)
         self.obs = np.zeros((n, self.width), np.float32)
 
-        # the tree of simulated season beginnings: node ids below len(all_years) are the years
+        # the tree of season beginnings: numbers below len(all_years) are the years; up to
+        # cache_size stored states and eight times as many numbered beginnings
         self.n_roots = len(all_years)
-        self.cache_size = int(cache_size) if cache_size > self.n_roots else 0
+        self.cache_size = int(cache_size) if cache_size > 0 else 0
         size = self.cache_size
+        keys = 8 * size + self.n_roots if size else 0
         self.node = np.full(n, -1, np.int64)
         self.tree = Dict.empty(key_type=types.UniTuple(types.int64, 2), value_type=types.int64)
-        self.tree_count = np.array([self.n_roots], np.int64)
+        self.tree_count = np.array([self.n_roots, 0, keys], np.int64)   # numbers, stored, limit
+        self.tree_slot = np.full(keys, -1, np.int64)   # stored state of each number, or -1
         self.tree_state = np.zeros((size, self.batch.state.dtype.itemsize), np.uint8)
         self.tree_flux = np.zeros((size, self.batch.water_flux.shape[2]))
         self.tree_t_now = np.zeros(size, np.int64)
@@ -291,11 +294,19 @@ class BatchEnv:
                 b.field_season, b.field_fallow, b.irr, b.co2, b.evap_time_steps, b.water_storage,
                 b.water_flux, b.crop_growth, b.water_stress, b.final, b.rz_cache,
                 self.cache_size, self.n_roots, self.node, self.tree, self.tree_count,
-                self.tree_state, self.tree_flux, self.tree_t_now, self.tree_finished,
+                self.tree_slot, self.tree_state, self.tree_flux, self.tree_t_now, self.tree_finished,
                 self.tree_final, b.state.view(np.uint8).reshape(self.n, -1), b.water_flux[:, 0],
                 b.day_of_month, b.month,
                 self.codes, self.scale_mean, self.scale_std, self.scaled, self.obs)
         return self._args
+
+
+@njit(cache=True, inline="always")
+def _copy(dst, src):
+    """dst[:] = src[:] for 1-D arrays of one length, as a plain loop: numba's slice assignment
+    copies element by element through its general indexing, about 5 ns a byte."""
+    for i in range(dst.shape[0]):
+        dst[i] = src[i]
 
 
 @njit(cache=True)
@@ -304,7 +315,8 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
              dst_rows, src_rows, interval, state, crop, weather, in_window, harvest_today,
              last_day, t_now, finished, prof, soil, field_season, field_fallow, irr, co2,
              evap_time_steps, water_storage, water_flux, crop_growth, water_stress, final,
-             rz_cache, cache_size, n_roots, node, tree, tree_count, tree_state, tree_flux,
+             rz_cache, cache_size, n_roots, node, tree, tree_count, tree_slot, tree_state,
+             tree_flux,
              tree_t_now, tree_finished, tree_final, state_bytes, flux_now, day_of_month, month,
              codes, scale_mean, scale_std, scaled, obs,
              reward, done, ended_year, ended_yield, ended_irrigation, ended_dead):
@@ -319,10 +331,15 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
             return True
     active = ~finished
     rejected = np.zeros(n, np.bool_)
-    if cache_size > 0 and tree_count[0] >= cache_size:   # the tree is full: start it again
+    if cache_size > 0 and tree_count[0] >= tree_count[2]:   # no number left: start again
         tree.clear()
         tree_count[0] = n_roots
+        tree_count[1] = 0
+        tree_slot[:] = -1
         node[:] = -1
+    if cache_size > 0 and tree_count[1] >= cache_size:   # no space left: drop the states
+        tree_slot[:] = -1
+        tree_count[1] = 0
     bits = np.empty(1)
     bits_int = bits.view(np.int64)
     for b in range(n):
@@ -336,33 +353,42 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
         used[b] += applied
         cached = cache_size > 0 and active[b] and node[b] >= 0
         child = -1
+        slot = -1
         key = (node[b], np.int64(0))
         if cached:
             bits[0] = applied
             key = (node[b], bits_int[0])
             if key in tree:
                 child = tree[key]
-        if child >= 0:   # a known beginning: copy the state the simulation left
-            state_bytes[b, :] = tree_state[child, :]
-            flux_now[b, :] = tree_flux[child, :]
-            t_now[b] = tree_t_now[child]
-            finished[b] = tree_finished[child]
-            final[b, :] = tree_final[child, :]
+                slot = tree_slot[child]
+        if slot >= 0:   # a repeated beginning: copy the state the simulation left
+            _copy(state_bytes[b], tree_state[slot])
+            _copy(flux_now[b], tree_flux[slot])
+            t_now[b] = tree_t_now[slot]
+            finished[b] = tree_finished[slot]
+            _copy(final[b], tree_final[slot])
             node[b] = child
         else:
             advance_season(b, state, crop, weather, in_window, harvest_today, last_day, t_now,
                            finished, applied, interval, prof, soil, field_season, field_fallow,
                            irr, co2, evap_time_steps, False, water_storage, water_flux,
                            crop_growth, water_stress, final, rz_cache)
-            if cached:
-                new = tree_count[0]
+            if cached and child >= 0:   # seen before: store the state
+                new = tree_count[1]
                 if new < cache_size:
-                    tree_state[new, :] = state_bytes[b, :]
-                    tree_flux[new, :] = flux_now[b, :]
+                    _copy(tree_state[new], state_bytes[b])
+                    _copy(tree_flux[new], flux_now[b])
                     tree_t_now[new] = t_now[b]
                     tree_finished[new] = finished[b]
-                    tree_final[new, :] = final[b, :]
+                    _copy(tree_final[new], final[b])
+                    tree_slot[child] = new
+                    tree_count[1] = new + 1
+                node[b] = child
+            elif cached:   # seen for the first time: a number only
+                new = tree_count[0]
+                if new < tree_count[2]:
                     tree[key] = new
+                    tree_slot[new] = -1
                     tree_count[0] = new + 1
                     node[b] = new
                 else:
@@ -398,7 +424,7 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
         for k in range(n_done):
             b = idx[k]
             for a in range(len(dst_rows)):
-                dst_rows[a][b, :] = src_rows[a][rows[k], :]
+                _copy(dst_rows[a][b], src_rows[a][rows[k]])
             node[b] = rows[k]
             used[b] = 0.0
             year[b] = year_of_row[rows[k]]
