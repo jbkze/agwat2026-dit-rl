@@ -28,8 +28,10 @@ of another version, a CPU without FMA, where ucrtbase takes a different path) ca
 before the functions replace np.tanh and np.exp on that machine.
 """
 import numpy as np
+from llvmlite import binding as llvm_binding
 from llvmlite import ir
 from numba import njit, prange, types
+from numba.core import cgutils
 from numba.extending import intrinsic
 
 
@@ -255,6 +257,123 @@ def tanh32_array(z):
     out = np.empty_like(z)
     tanh32_into(z.reshape(z.size), out.reshape(out.size))
     return out
+
+
+# --- tanh on 16 floats at once ----------------------------------------------------------------
+LANES = 16   # floats per AVX-512 register
+
+
+def _vec_tanh_codegen(context, builder, signature, args):
+    """IR of tanh32_vec_into: tanh32's operations on <16 x float>, the 32-entry tables looked up
+    with a two-register permute (vpermi2ps) instead of a gather, one division per lane (the one
+    its branch needs), the last lanes masked."""
+    i1, i32, i64 = ir.IntType(1), ir.IntType(32), ir.IntType(64)
+    f32 = ir.FloatType()
+    vf = ir.VectorType(f32, LANES)
+    vi = ir.VectorType(i32, LANES)
+    vb = ir.VectorType(i1, LANES)
+    vptr = vf.as_pointer()
+    mod = builder.module
+    fn = cgutils.get_or_insert_function
+    fma = fn(mod, ir.FunctionType(vf, [vf] * 3), "llvm.fma.v16f32")
+    load = fn(mod, ir.FunctionType(vf, [vptr, i32, vb, vf]), "llvm.masked.load.v16f32.p0v16f32")
+    store = fn(mod, ir.FunctionType(ir.VoidType(), [vf, vptr, i32, vb]),
+               "llvm.masked.store.v16f32.p0v16f32")
+    perm = fn(mod, ir.FunctionType(vf, [vf, vi, vf]), "llvm.x86.avx512.vpermi2var.ps.512")
+    src = context.make_array(signature.args[0])(context, builder, args[0])
+    dst = context.make_array(signature.args[1])(context, builder, args[1])
+    n = cgutils.unpack_tuple(builder, src.shape)[0]
+
+    def cf(v):
+        return ir.Constant(vf, [float(np.float32(v))] * LANES)
+
+    def ci(v):
+        return ir.Constant(vi, [int(v)] * LANES)
+
+    def table(values):
+        vals = [float(v) for v in values]
+        return ir.Constant(vf, vals[:LANES]), ir.Constant(vf, vals[LANES:])
+
+    hi_tab, lo_tab = table(_EXP2_32_HI), table(_EXP2_32_LO)
+    lane = ir.Constant(ir.VectorType(i64, LANES), list(range(LANES)))
+    align = ir.Constant(i32, 4)
+    zero = cf(0.0)
+    one, two, half, ten = cf(_ONE), cf(_TWO), cf(_HALF), cf(_TEN)
+    n_vec = builder.udiv(builder.add(n, ir.Constant(i64, LANES - 1)), ir.Constant(i64, LANES))
+    with cgutils.for_range(builder, n_vec) as loop:
+        at = builder.mul(loop.index, ir.Constant(i64, LANES))
+        left = builder.sub(n, at)
+        splat = builder.insert_element(ir.Constant(ir.VectorType(i64, LANES), ir.Undefined), left,
+                                       ir.Constant(i32, 0))
+        splat = builder.shuffle_vector(splat, splat, ir.Constant(vi, [0] * LANES))
+        mask = builder.icmp_unsigned("<", lane, splat)
+        sp = builder.bitcast(builder.gep(src.data, [at]), vptr)
+        dp = builder.bitcast(builder.gep(dst.data, [at]), vptr)
+        x = builder.call(load, [sp, align, mask, zero])
+        bits = builder.bitcast(x, vi)
+        abits = builder.and_(bits, ci(0x7FFFFFFF))
+        a = builder.bitcast(abits, vf)
+        s = builder.select(builder.icmp_unsigned("==", bits, abits), one, cf(-1.0))
+        a2 = builder.fmul(a, a)
+        a3 = builder.fmul(a2, a)
+        near = builder.fcmp_ordered("<", a, cf(_NINE_TENTHS))
+        c0 = builder.select(near, cf(_P0), cf(_R0))
+        c1 = builder.select(near, cf(_P1), cf(_R1))
+        c2 = builder.select(near, cf(_P2), cf(_R2))
+        d0 = builder.select(near, cf(_Q0), cf(_S0))
+        d1 = builder.select(near, cf(_Q1), cf(_S1))
+        inner = builder.call(fma, [a2, c0, builder.fneg(c1)])
+        num = builder.fmul(builder.call(fma, [a2, inner, builder.fneg(c2)]), a3)
+        den = builder.call(fma, [a2, d0, d1])
+        ae = builder.select(builder.fcmp_ordered("<=", a, ten), a, ten)
+        ae = builder.select(builder.fcmp_ordered("<", ae, one), one, ae)
+        a2x = builder.fadd(ae, ae)
+        nn = builder.fptosi(builder.fadd(builder.fmul(a2x, cf(_INV_LN2_32)), half), vi)
+        nf = builder.sitofp(nn, vf)
+        mnf = builder.sitofp(builder.sub(ci(0), nn), vf)
+        hi = builder.call(fma, [builder.fneg(nf), cf(_LN2_32_HI), a2x])
+        r = builder.call(fma, [mnf, cf(_LN2_32_LO), hi])
+        q = builder.fadd(builder.call(fma, [builder.fmul(r, r),
+                                            builder.call(fma, [r, cf(_SIXTH), half]),
+                                            builder.fmul(mnf, cf(_LN2_32_LO))]), hi)
+        j = builder.and_(nn, ci(31))
+        m = builder.ashr(nn, ci(5))
+        m1 = builder.ashr(m, ci(1))
+        t1 = builder.call(perm, [hi_tab[0], j, hi_tab[1]])
+        t2 = builder.call(perm, [lo_tab[0], j, lo_tab[1]])
+        scale1 = builder.bitcast(builder.shl(builder.add(m1, ci(127)), ci(23)), vf)
+        scale2 = builder.bitcast(builder.shl(builder.add(builder.sub(m, m1), ci(127)), ci(23)), vf)
+        e = builder.fmul(builder.fadd(builder.call(fma, [builder.fadd(t2, t1), q, t2]), t1), scale1)
+        big = builder.call(fma, [scale2, e, one])
+        # one division per lane: num / den for |x| <= 1, 2 / big above (the same quotients)
+        rational = builder.fcmp_ordered("<=", a, one)
+        quotient = builder.fdiv(builder.select(rational, num, two),
+                                builder.select(rational, den, big))
+        y = builder.select(rational, builder.fadd(a, quotient), builder.fsub(one, quotient))
+        y = builder.select(builder.fcmp_ordered(">", a, ten), one, y)
+        res = builder.fmul(s, y)
+        res = builder.select(builder.icmp_unsigned("<", abits, ci(0x39000000)), x, res)
+        quiet = builder.bitcast(builder.or_(bits, ci(0x00400000)), vf)
+        res = builder.select(builder.icmp_unsigned(">", abits, ci(0x7F800000)), quiet, res)
+        builder.call(store, [res, dp, align, mask])
+    return context.get_dummy_value()
+
+
+@intrinsic
+def _tanh32_vec(typingctx, src, dst):
+    ok = all(isinstance(t, types.Array) and t.ndim == 1 and t.dtype == types.float32
+             and t.layout == "C" for t in (src, dst))
+    return (types.void(src, dst), _vec_tanh_codegen) if ok else None
+
+
+@njit(cache=True)
+def tanh32_vec_into(src, dst):
+    """dst[i] = tanh32(src[i]) for contiguous 1-D float32 arrays, 16 values per AVX-512 register.
+    The same operations as tanh32 in the same order, so the same bits; needs AVX-512 (HAS_AVX512)."""
+    _tanh32_vec(src, dst)
+
+
+HAS_AVX512 = bool(llvm_binding.get_host_cpu_features().get("avx512f"))
 
 
 _CHUNK = 1 << 22
