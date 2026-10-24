@@ -14,8 +14,8 @@ import numpy as np
 import torch
 
 from ditrl.batch.env import CONSTRAINTS, BatchEnv
-from ditrl.batch.fused import FusedAgents
-from ditrl.batch.ppo import Agents, PPOConfig, advantages, to_tensor
+from ditrl.batch.fused import FusedAgents, advantages as fused_advantages
+from ditrl.batch.ppo import Agents, PPOConfig, to_tensor
 from ditrl.batch.rollout import EVALUATE, MASKED, collect
 from ditrl.compiled.season import StartStates
 
@@ -239,18 +239,17 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
         last = agents.value(to_tensor(obs).view(A, E, -1))
         rollout = {"obs": torch.from_numpy(bufs["obs"]),
                    "actions": torch.from_numpy(bufs["actions_c" if continuous else "actions_d"]),
-                   "log_probs": torch.from_numpy(bufs["log_probs"]),
-                   "values": torch.from_numpy(bufs["values"]),
-                   "rewards": torch.from_numpy(bufs["rewards"]),
-                   "dones": torch.from_numpy(bufs["dones"])}   # [T, A, E, ...]
+                   "log_probs": torch.from_numpy(bufs["log_probs"])}   # [T, A, E, ...]
         if not continuous:
             rollout["masks"] = torch.from_numpy(bufs["masks"])
-        adv, ret = advantages(rollout["rewards"], rollout["values"], rollout["dones"], last,
-                              cfg.gamma, cfg.gae_lambda)
+        # advantages and returns, agent-major [A, T * E] as the update takes the samples
+        adv, ret = np.empty((A, T * E), np.float32), np.empty((A, T * E), np.float32)
+        fused_advantages(bufs["rewards"], bufs["values"], bufs["dones"], last.numpy(),
+                         np.float32(cfg.gamma), np.float32(cfg.gamma * cfg.gae_lambda), adv, ret)
         flat = lambda x: x.transpose(0, 1).reshape(A, T * E, *x.shape[3:])   # noqa: E731
         data = {"obs": flat(rollout["obs"]), "actions": flat(rollout["actions"]),
-                "log_probs": flat(rollout["log_probs"]), "advantages": flat(adv),
-                "returns": flat(ret)}
+                "log_probs": flat(rollout["log_probs"]), "advantages": torch.from_numpy(adv),
+                "returns": torch.from_numpy(ret)}
         if "masks" in rollout:
             data["masks"] = flat(rollout["masks"])
         agents.update(data, torch.as_tensor(active), generator)

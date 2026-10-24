@@ -295,6 +295,62 @@ def _adam(p, g, m, v, coef, b1, b2, step_size, root2, eps):
         p[j] -= step_size * m[j] / (np.sqrt(v[j]) / root2 + np.float32(eps))
 
 
+@njit(parallel=True, cache=True)
+def sample_orders(keys, orders):
+    """orders[a, e] = np.argsort(keys[a, e]) for keys in [0, 1), by a bucket sort (one bucket per
+    key, then insertion sort within a bucket), which is several times faster than numpy's sort.
+    For distinct keys the order is unique, so it equals numpy's. Returns ties[a, e], True where a
+    row has equal keys, for which numpy's unstable sort may order them otherwise: the caller sorts
+    those rows with np.argsort."""
+    n_agents, n_epochs, n = keys.shape
+    ties = np.zeros((n_agents, n_epochs), np.bool_)
+    for r in prange(n_agents * n_epochs):
+        a, e = r // n_epochs, r % n_epochs
+        key = keys[a, e]
+        out = orders[a, e]
+        start = np.zeros(n + 1, np.int64)
+        for i in range(n):
+            start[min(int(key[i] * n), n - 1) + 1] += 1
+        for b in range(n):
+            start[b + 1] += start[b]
+        fill = start[:n].copy()
+        for i in range(n):
+            b = min(int(key[i] * n), n - 1)
+            out[fill[b]] = i
+            fill[b] += 1
+        for b in range(n):
+            for j in range(start[b] + 1, start[b + 1]):
+                i = out[j]
+                k = j
+                while k > start[b] and key[out[k - 1]] > key[i]:
+                    out[k] = out[k - 1]
+                    k -= 1
+                out[k] = i
+        for j in range(1, n):
+            if key[out[j - 1]] == key[out[j]]:
+                ties[a, e] = True
+    return ties
+
+
+@njit(cache=True)
+def advantages(rewards, values, dones, last_values, gamma, gamma_lam, adv, ret):
+    """ditrl.batch.ppo.advantages (generalized advantage estimation) for rollout buffers
+    [T, A, E] and the values after them [A, E], written to adv and ret [A, T * E], the order of
+    the samples in FusedAgents.update. torch's float32 operations in the same order: gamma and
+    gamma * lam (computed in float64, as Python does) are float32."""
+    n_steps, n_agents, envs = rewards.shape
+    for a in range(n_agents):
+        for e in range(envs):
+            last = np.float32(0.0)
+            for t in range(n_steps - 1, -1, -1):
+                next_value = last_values[a, e] if t == n_steps - 1 else values[t + 1, a, e]
+                keep = np.float32(1.0) - dones[t, a, e]
+                delta = (rewards[t, a, e] + gamma * next_value * keep) - values[t, a, e]
+                last = delta + gamma_lam * keep * last
+                adv[a, t * envs + e] = last
+                ret[a, t * envs + e] = last + values[t, a, e]
+
+
 class FusedAgents:
     """ditrl.batch.ppo.Agents with the compiled update: the same initialization and sampling
     (torch reads the flat parameter rows through views), `update` runs `update` above."""
@@ -361,7 +417,10 @@ class FusedAgents:
         n_agents, n = obs.shape[0], obs.shape[1]
         seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator))
         rng = np.random.default_rng(seed)
-        orders = np.argsort(rng.random((n_agents, cfg.n_epochs, n)), axis=2)
+        keys = rng.random((n_agents, cfg.n_epochs, n))
+        orders = np.empty(keys.shape, np.int64)
+        for a, epoch in np.argwhere(sample_orders(keys, orders)):   # equal keys: numpy's order
+            orders[a, epoch] = np.argsort(keys[a, epoch])
         actions = rollout["actions"].numpy()
         if self.continuous:
             actions_c = np.ascontiguousarray(actions, np.float32)
