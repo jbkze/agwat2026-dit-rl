@@ -76,13 +76,17 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
                 act_count[0] = 0
                 act_count[1] = tree_count[3]
             for a in range(n_agents):
+                if finished[a]:   # an agent that stopped: its actions are never used
+                    continue
                 bits[0] = budget[a]
                 key = (np.int64(a), node[a], bits_int[0])
-                keep = node[a] >= 0 and not finished[a]
+                keep = node[a] >= 0
                 slot = -1
                 if keep and key in act_tree:
                     slot = act_tree[key]
+                act_count[3] += 1
                 if slot >= 0:
+                    act_count[2] += 1
                     lse, value = act_lse[slot], act_value[slot]
                     row = act_out[slot]
                 else:
@@ -102,6 +106,8 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
                            uniforms, normals, actions_d, actions_c, logp, values)
         else:
             for a in range(n_agents):
+                if finished[a * envs]:   # an agent that stopped (all its seasons are finished)
+                    continue
                 act_agent(a, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs3,
                           masks, not continuous, continuous, False, uniforms, normals, actions_d,
                           actions_c, logp, values)
