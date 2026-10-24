@@ -2,6 +2,8 @@
 
 torch spends most of an update on the fixed cost of many small operations. Here each agent's minibatch update (forward pass, the gradients of the clipped surrogate and the value loss written out by hand, gradient-norm clipping and Adam) runs as one compiled loop, and the agents run on all cores at once. An agent has about 10,000 parameters, which stay in the processor's cache for its whole update.
 
+Nothing is allocated per minibatch: every agent gets its workspaces once per update, and the layers write into slots of them. The matrix products are those of ditrl.batch.blas, which give the bits of numba's np.dot (OpenBLAS) without calling it, and tanh and exp come from ditrl.batch.fastmath where a quick check at import finds that it gives the C library's bits. The update and act_agent therefore give the same bits as with np.dot, np.tanh and np.exp.
+
 Parameters of all agents live in flat float32 arrays, one row per agent (`Layout` gives the offset of every weight and bias), so that torch can read the same memory for sampling actions. `ditrl batch check` compares this update with torch's automatic gradients.
 
 The entropy bonus is not implemented: every method of the plan uses ent_coef 0, and a group with another value is refused.
@@ -10,10 +12,13 @@ The entropy bonus is not implemented: every method of the plan uses ent_coef 0, 
 from __future__ import annotations
 
 import math
+import os
 
 import numpy as np
 from numba import njit, prange
 
+from ditrl.batch import fastmath
+from ditrl.batch.blas import dot, dot_nt, dot_tn, view2d
 from ditrl.batch.ppo import ADAM_EPS
 
 LOG_2PI = math.log(2 * math.pi)
@@ -42,51 +47,115 @@ class Layout:
 
 
 @njit(cache=True)
-def _forward(x, flat, sizes, offsets):
-    """MLP forward for a minibatch x[bs, in]. Returns the output of the last layer (no
-    activation) and the input of every layer (x, then the tanh outputs), for the backward pass."""
-    acts = [x]
-    h = x
-    n_layers = offsets.shape[0]
-    for layer in range(n_layers):
-        w0, b0 = offsets[layer]
-        n_in, n_out = sizes[layer], sizes[layer + 1]
-        w = flat[w0:b0].reshape(n_in, n_out)
-        b = flat[b0:b0 + n_out]
-        z = np.dot(h, w)
-        for i in range(z.shape[0]):
-            for j in range(n_out):
-                z[i, j] += b[j]
-        if layer < n_layers - 1:
-            h = np.tanh(z)
-            acts.append(h)
-        else:
-            h = z
-    return h, acts
+def _libm_tanh_into(src, dst):
+    for i in range(src.size):
+        dst[i] = np.tanh(src[i])
+
+
+@njit(cache=True, inline="always")
+def _libm_exp(x):
+    return np.exp(x)
 
 
 @njit(cache=True)
-def _backward(delta, flat, grad, sizes, offsets, acts):
-    """Gradients of the MLP parameters for the output gradient delta[bs, out], added to grad."""
+def _fastmath_mismatches(x):
+    """Values of x for which ditrl.batch.fastmath's tanh or exp gives other bits than numba's
+    np.tanh or np.exp (the C library)."""
+    t = np.empty_like(x)
+    fastmath.tanh32_into(x, t)
+    bad = 0
+    for i in range(x.size):
+        if (fastmath._differ(t[i], np.tanh(x[i]))
+                or fastmath._differ(fastmath.exp32(x[i]), np.exp(x[i]))):
+            bad += 1
+    return bad
+
+
+def _fastmath_agrees() -> bool:
+    """A quick check that fastmath reproduces this machine's C library: 4 million random bit
+    patterns and every multiple of 2^-16 in [-10, 10]. fastmath.verify() checks all 2^32 inputs
+    (50 s); DITRL_FASTMATH=0 turns fastmath off."""
+    if os.environ.get("DITRL_FASTMATH", "1") == "0":
+        return False
+    rng = np.random.default_rng(0)
+    x = np.concatenate([rng.integers(0, 2**32, 1 << 22, dtype=np.uint32).view(np.float32),
+                        (np.arange(-10 * 2**16, 10 * 2**16 + 1) / 2**16).astype(np.float32)])
+    return _fastmath_mismatches(x) == 0
+
+
+# The tanh of the hidden layers and every exp of the update and of act_agent: fastmath where it
+# gives the C library's bits, else the library. numba compiles the choice into its cache, so after
+# a change of DITRL_FASTMATH (or of the C library) the cache must be cleared.
+FASTMATH = _fastmath_agrees()
+tanh_into = fastmath.tanh32_into if FASTMATH else _libm_tanh_into
+exp = fastmath.exp32 if FASTMATH else _libm_exp
+
+
+@njit(cache=True)
+def _slot(buf, slot, rows, cols, width):
+    """View [rows, cols] of slot `slot` of a workspace with slots of rows * width floats."""
+    at = slot * rows * width
+    return view2d(buf, at, rows, cols)
+
+
+@njit(cache=True)
+def _forward(x, flat, sizes, offsets, buf, slot0, width):
+    """MLP forward for a minibatch x[bs, in], without allocating: the output of layer l (after
+    tanh, none for the last layer) goes to slot slot0 + l of buf. Returns the last output."""
+    bs = x.shape[0]
+    n_layers = offsets.shape[0]
+    h = x
+    for layer in range(n_layers):
+        w0, b0 = offsets[layer]
+        n_in, n_out = sizes[layer], sizes[layer + 1]
+        w = view2d(flat, w0, n_in, n_out)
+        b = flat[b0:b0 + n_out]
+        z = _slot(buf, slot0 + layer, bs, n_out, width)
+        dot(h, w, z)
+        for i in range(bs):
+            for j in range(n_out):
+                z[i, j] += b[j]
+        if layer < n_layers - 1:
+            flat_z = buf[(slot0 + layer) * bs * width:][:bs * n_out]
+            tanh_into(flat_z, flat_z)
+        h = z
+    return h
+
+
+@njit(cache=True)
+def _backward(delta, x, flat, grad, sizes, offsets, buf, slot0, width, back, gw, wt):
+    """Gradients of the MLP parameters for the output gradient delta[bs, out], added to grad.
+    The inputs of the layers are x and the slots of `_forward`; back (two slots), gw and wt are
+    workspaces of bs * width and width * width floats."""
+    bs = delta.shape[0]
     n_layers = offsets.shape[0]
     for layer in range(n_layers - 1, -1, -1):
         w0, b0 = offsets[layer]
         n_in, n_out = sizes[layer], sizes[layer + 1]
-        a = acts[layer]
-        gw = np.dot(a.T, delta)
-        grad[w0:b0] += gw.reshape(n_in * n_out)
+        a = x if layer == 0 else _slot(buf, slot0 + layer - 1, bs, n_in, width)
+        g = view2d(gw, 0, n_in, n_out)
+        dot_tn(a, delta, g)
+        for p in range(n_in):
+            for j in range(n_out):
+                grad[w0 + p * n_out + j] += g[p, j]
+        # bias: one sum over the minibatch per output, with the loop over outputs innermost so
+        # that it is vectorized (gw is free again)
+        s = gw[:n_out]
         for j in range(n_out):
-            s = np.float32(0.0)
-            for i in range(delta.shape[0]):
-                s += delta[i, j]
-            grad[b0 + j] += s
+            s[j] = np.float32(0.0)
+        for i in range(bs):
+            for j in range(n_out):
+                s[j] += delta[i, j]
+        for j in range(n_out):
+            grad[b0 + j] += s[j]
         if layer > 0:
-            w = flat[w0:b0].reshape(n_in, n_out)
-            back = np.dot(delta, w.T)
-            for i in range(back.shape[0]):
+            w = view2d(flat, w0, n_in, n_out)
+            d = _slot(back, layer & 1, bs, n_in, width)
+            dot_nt(delta, w, view2d(wt, 0, n_out, n_in), d)
+            for i in range(bs):
                 for j in range(n_in):
-                    back[i, j] *= np.float32(1.0) - a[i, j] * a[i, j]
-            delta = back
+                    d[i, j] *= np.float32(1.0) - a[i, j] * a[i, j]
+            delta = d
 
 
 @njit(parallel=True, cache=True)
@@ -107,19 +176,32 @@ def update(pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets,
         g_vf = np.empty(vf.shape[1], np.float32)
         g_ls = np.empty(log_std.shape[1], np.float32)
         n_act = pi_sizes[-1]
+        # workspaces of the agent, for all its minibatches
+        n_obs = obs.shape[2]
+        rows = min(batch_size, n)
+        width = max(pi_sizes.max(), vf_sizes.max())
+        x_ws = np.empty(rows * n_obs, np.float32)
+        acts = np.empty(2 * pi_offsets.shape[0] * rows * width, np.float32)
+        back = np.empty(2 * rows * width, np.float32)
+        gw = np.empty(width * width, np.float32)
+        wt = np.empty(width * width, np.float32)
+        delta_ws = np.empty(rows * width, np.float32)
+        advs_ws = np.empty(rows, np.float32)
+        std = np.empty(n_act, np.float32)
+        vf_slot = pi_offsets.shape[0]
         for epoch in range(n_epochs):
             for start in range(0, n, batch_size):
                 stop = min(start + batch_size, n)
                 bs = stop - start
                 idx = orders[a, epoch, start:stop]
-                x = np.empty((bs, obs.shape[2]), np.float32)
+                x = view2d(x_ws, 0, bs, n_obs)
                 for i in range(bs):
                     x[i] = obs[a, idx[i]]
                 g_pi[:] = 0.0
                 g_vf[:] = 0.0
                 g_ls[:] = 0.0
                 # advantages normalized over the minibatch (unbiased standard deviation)
-                advs = np.empty(bs, np.float32)
+                advs = advs_ws[:bs]
                 for i in range(bs):
                     advs[i] = adv_all[a, idx[i]]
                 if bs > 1:
@@ -131,9 +213,10 @@ def update(pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets,
                     for i in range(bs):
                         advs[i] = (advs[i] - mean) / (sd + np.float32(1e-8))
                 # policy: log-probability of the stored action, its gradient wrt the head
-                out, acts_pi = _forward(x, pi[a], pi_sizes, pi_offsets)
-                delta = np.zeros((bs, n_act), np.float32)
-                std = np.exp(log_std[a])
+                out = _forward(x, pi[a], pi_sizes, pi_offsets, acts, 0, width)
+                delta = view2d(delta_ws, 0, bs, n_act)
+                for j in range(n_act):
+                    std[j] = exp(log_std[a, j])
                 for i in range(bs):
                     k = idx[i]
                     if continuous:
@@ -149,10 +232,10 @@ def update(pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets,
                             mx = max(mx, out[i, j])
                         s = np.float32(0.0)
                         for j in range(n_act):
-                            s += np.exp(out[i, j] - mx)
+                            s += exp(out[i, j] - mx)
                         lse = mx + np.log(s)
                         lp = out[i, actions_d[a, k]] - lse
-                    ratio = np.exp(lp - old_logp[a, k])
+                    ratio = exp(lp - old_logp[a, k])
                     s1 = advs[i] * ratio
                     lo = np.float32(1.0 - clip_range)
                     hi = np.float32(1.0 + clip_range)
@@ -166,16 +249,18 @@ def update(pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets,
                             g_ls[j] += g * (diff * diff / (std[j] * std[j]) - np.float32(1.0))
                     else:
                         for j in range(n_act):
-                            p = np.exp(out[i, j] - lse)
+                            p = exp(out[i, j] - lse)
                             onehot = np.float32(1.0) if j == actions_d[a, k] else np.float32(0.0)
                             delta[i, j] = g * (onehot - p)
-                _backward(delta, pi[a], g_pi, pi_sizes, pi_offsets, acts_pi)
+                _backward(delta, x, pi[a], g_pi, pi_sizes, pi_offsets, acts, 0, width, back, gw,
+                          wt)
                 # value: vf_coef * mean((returns - values)^2)
-                values, acts_vf = _forward(x, vf[a], vf_sizes, vf_offsets)
-                dv = np.empty((bs, 1), np.float32)
+                values = _forward(x, vf[a], vf_sizes, vf_offsets, acts, vf_slot, width)
+                dv = view2d(delta_ws, 0, bs, 1)
                 for i in range(bs):
                     dv[i, 0] = np.float32(vf_coef * 2.0 / bs) * (values[i, 0] - ret_all[a, idx[i]])
-                _backward(dv, vf[a], g_vf, vf_sizes, vf_offsets, acts_vf)
+                _backward(dv, x, vf[a], g_vf, vf_sizes, vf_offsets, acts, vf_slot, width, back,
+                          gw, wt)
                 # one gradient norm over all parameters of the agent, clipped as torch does
                 sq = np.float32(0.0)
                 for j in range(g_pi.shape[0]):
@@ -199,8 +284,10 @@ def update(pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets,
                     _adam(log_std[a], g_ls, m_ls[a], v_ls[a], coef, b1, b2, step_size, root2, eps)
 
 
-@njit(cache=True)
+@njit(cache=True, error_model="numpy")
 def _adam(p, g, m, v, coef, b1, b2, step_size, root2, eps):
+    """One Adam step. numpy's error model drops the check for division by zero, so that the loop
+    is vectorized; every element is computed alone, so the bits are the same."""
     for j in range(p.shape[0]):
         gj = g[j] * coef
         m[j] = np.float32(b1) * m[j] + np.float32(1.0 - b1) * gj
@@ -315,15 +402,18 @@ def act_agent(a, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, ob
               log_probs, values):
     """`act` for agent a."""
     x = np.ascontiguousarray(obs[a])
-    out, _ = _forward(x, pi[a], pi_sizes, pi_offsets)
-    v, _ = _forward(x, vf[a], vf_sizes, vf_offsets)
+    width = max(pi_sizes.max(), vf_sizes.max())
+    n_layers = pi_offsets.shape[0]
+    buf = np.empty(2 * n_layers * x.shape[0] * width, np.float32)
+    out = _forward(x, pi[a], pi_sizes, pi_offsets, buf, 0, width)
+    v = _forward(x, vf[a], vf_sizes, vf_offsets, buf, n_layers, width)
     n_act = out.shape[1]
     for i in range(x.shape[0]):
         values[a, i] = v[i, 0]
         if continuous:
             lp = np.float32(0.0)
             for j in range(n_act):
-                std = np.exp(log_std[a, j])
+                std = exp(log_std[a, j])
                 z = np.float32(0.0) if deterministic else normals[a, i, j]
                 actions_c[a, i, j] = out[i, j] + std * z
                 lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
@@ -336,7 +426,7 @@ def act_agent(a, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, ob
                 mx = max(mx, out[i, j])
             s = np.float32(0.0)
             for j in range(n_act):
-                s += np.exp(out[i, j] - mx)
+                s += exp(out[i, j] - mx)
             lse = mx + np.log(s)
             if deterministic:
                 pick = 0
@@ -350,7 +440,7 @@ def act_agent(a, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, ob
                 for j in range(n_act):
                     if has_masks and not masks[a, i, j]:
                         continue
-                    c += np.exp(out[i, j] - lse)
+                    c += exp(out[i, j] - lse)
                     if u < c:
                         pick = j
                         break
