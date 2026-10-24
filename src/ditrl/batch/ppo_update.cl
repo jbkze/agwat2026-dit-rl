@@ -43,6 +43,22 @@ static float block_dot(__local const float *d, __local const float *a, int p, in
     return total;
 }
 
+// s + v[0] + v[1] + ... + v[n-1], added one after the other. The values are read 16 at a time
+// before they are added, so that the reads do not wait for the additions.
+static float sum_in_order(float s, __local const float *v, int n) {
+    __local const float4 *v4 = (__local const float4 *)v;
+    int e = 0;
+    for (; e + 16 <= n; e += 16) {
+        float4 a = v4[e / 4], b = v4[e / 4 + 1], c = v4[e / 4 + 2], d = v4[e / 4 + 3];
+        s = s + a.x; s = s + a.y; s = s + a.z; s = s + a.w;
+        s = s + b.x; s = s + b.y; s = s + b.z; s = s + b.w;
+        s = s + c.x; s = s + c.y; s = s + c.z; s = s + c.w;
+        s = s + d.x; s = s + d.y; s = s + d.z; s = s + d.w;
+    }
+    for (; e < n; e++) s = s + v[e];
+    return s;
+}
+
 static void load(__local float *dst, __global const float *src, int n, int tid) {
     for (int e = tid; e < n; e += WG) dst[e] = src[e];
 }
@@ -140,7 +156,8 @@ static void weight_grads(__local const float *A, int ni, __local const float *D,
 }
 
 // The gradient for the layer's input, dl @ W.T times tanh's derivative 1 - a^2, written over D
-// as a [BS, HIDDEN] tile (a in A and dl in D local, W[HIDDEN, no] global).
+// as a [BS, HIDDEN] tile (a in A and dl in D local, W[HIDDEN, no] global; staging W in local
+// memory over A was slower, because of the extra barriers).
 static void back(__local const float *A, __local float *D, int no, __global const float *Wl, int tid) {
     int i0 = (tid / 16) * 4, p0 = (tid % 16) * 4;
     float acc[4][4];
@@ -320,8 +337,10 @@ void ppo_update(__global float *pi, __global float *vf, __global float *log_std,
                     if (e < TILE) L0[e] = s2; else L1[e - TILE] = s2;
                 }
                 barrier(CLK_LOCAL_MEM_FENCE);
-                if (tid == 0)
-                    for (int e = 0; e < len; e++) sq = sq + (e < TILE ? L0[e] : L1[e - TILE]);
+                if (tid == 0) {   // in order; 16 values are loaded ahead of their additions
+                    sq = sum_in_order(sq, L0, min(len, TILE));
+                    if (len > TILE) sq = sum_in_order(sq, L1, len - TILE);
+                }
                 barrier(CLK_LOCAL_MEM_FENCE);
             }
             if (tid == 0) {
