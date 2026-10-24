@@ -198,7 +198,8 @@ class BatchEnv:
         keys = 8 * size + self.n_roots if size else 0
         self.node = np.full(n, -1, np.int64)
         self.tree = Dict.empty(key_type=types.UniTuple(types.int64, 2), value_type=types.int64)
-        self.tree_count = np.array([self.n_roots, 0, keys], np.int64)   # numbers, stored, limit
+        # numbers given, states stored, the limit of numbers, restarts of the tree
+        self.tree_count = np.array([self.n_roots, 0, keys, 0], np.int64)
         self.tree_slot = np.full(keys, -1, np.int64)   # stored state of each number, or -1
         self.tree_state = np.zeros((size, self.batch.state.dtype.itemsize), np.uint8)
         self.tree_flux = np.zeros((size, self.batch.water_flux.shape[2]))
@@ -335,6 +336,7 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
         tree.clear()
         tree_count[0] = n_roots
         tree_count[1] = 0
+        tree_count[3] += 1
         tree_slot[:] = -1
         node[:] = -1
     if cache_size > 0 and tree_count[1] >= cache_size:   # no space left: drop the states

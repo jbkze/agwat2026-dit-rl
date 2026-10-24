@@ -537,3 +537,65 @@ def act_agent(a, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, ob
                     pick -= 1
             actions_d[a, i] = pick
             log_probs[a, i] = out[i, pick] - lse
+
+
+# --- act_agent for one row, in two parts, so that the policy's outputs can be reused ------------
+@njit(cache=True)
+def policy_row(a, pi, vf, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks, has_masks,
+               continuous, out_row):
+    """The policy's output for the one observation obs[a, 0] as act_agent computes it: the
+    logits (masked ones at -1e8) or the mean into out_row; returns (lse, value), lse being the
+    log-sum-exp of the logits (0 for a continuous action)."""
+    x = np.ascontiguousarray(obs[a])
+    width = max(pi_sizes.max(), vf_sizes.max())
+    n_layers = pi_offsets.shape[0]
+    buf = np.empty(2 * n_layers * x.shape[0] * width, np.float32)
+    out = _forward(x, pi[a], pi_sizes, pi_offsets, buf, 0, width)
+    v = _forward(x, vf[a], vf_sizes, vf_offsets, buf, n_layers, width)
+    n_act = out.shape[1]
+    lse = np.float32(0.0)
+    if not continuous:
+        mx = np.float32(-3.0e38)
+        for j in range(n_act):
+            if has_masks and not masks[a, 0, j]:
+                out[0, j] = np.float32(-1e8)
+            mx = max(mx, out[0, j])
+        s = np.float32(0.0)
+        for j in range(n_act):
+            s += exp(out[0, j] - mx)
+        lse = mx + np.log(s)
+    for j in range(n_act):
+        out_row[j] = out[0, j]
+    return lse, v[0, 0]
+
+
+@njit(cache=True)
+def sample_row(a, out_row, lse, value, log_std, masks, has_masks, continuous, uniforms, normals,
+               actions_d, actions_c, log_probs, values):
+    """act_agent's sampling (not deterministic) for the one row of agent a, from policy_row's
+    outputs."""
+    n_act = out_row.shape[0]
+    values[a, 0] = value
+    if continuous:
+        lp = np.float32(0.0)
+        for j in range(n_act):
+            std = exp(log_std[a, j])
+            z = normals[a, 0, j]
+            actions_c[a, 0, j] = out_row[j] + std * z
+            lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
+        log_probs[a, 0] = lp
+    else:
+        u = uniforms[a, 0]
+        c = np.float32(0.0)
+        pick = n_act - 1
+        for j in range(n_act):
+            if has_masks and not masks[a, 0, j]:
+                continue
+            c += exp(out_row[j] - lse)
+            if u < c:
+                pick = j
+                break
+        while has_masks and not masks[a, 0, pick]:   # rounding left u above c
+            pick -= 1
+        actions_d[a, 0] = pick
+        log_probs[a, 0] = out_row[pick] - lse

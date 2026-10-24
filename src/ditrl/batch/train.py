@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
+from numba import types
+from numba.typed import Dict
 
 from ditrl.batch.env import CONSTRAINTS, BatchEnv
 from ditrl.batch.fused import FusedAgents, advantages as fused_advantages
@@ -196,6 +198,12 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
             "rewards": np.zeros((T, A, E), np.float32), "dones": np.zeros((T, A, E), np.float32),
             "masks": np.zeros((T, A, E, n_act), np.bool_)}
     depths = np.zeros(0) if continuous else env.depths
+    # policy outputs of the current rollout per agent, tree node and budget (rollout.collect)
+    act_tree = Dict.empty(key_type=types.UniTuple(types.int64, 3), value_type=types.int64)
+    act_out = np.zeros((T * A if E == 1 else 1, n_act), np.float32)
+    act_lse = np.zeros(act_out.shape[0], np.float32)
+    act_value = np.zeros(act_out.shape[0], np.float32)
+    act_count = np.zeros(2, np.int64)   # outputs kept, the tree restart they belong to
     max_depth = env.max_depth if continuous else 0.0
     obs = env.reset()
     log(f"group of {A} agents x {E} environments: setup {time.perf_counter() - t0:.1f} s")
@@ -203,6 +211,8 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
     seen_events = 0
     while active.any() and steps < rule["max_steps"]:
         t = 0
+        act_tree.clear()   # the weights change with every update
+        act_count[0] = 0
         while t < T:
             tr = time.perf_counter()
             status, t, steps = collect(
@@ -212,7 +222,8 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
                 agents.vf_layout.sizes, agents.vf_layout.offsets, continuous, agents.rng, depths,
                 max_depth, env.rng, env.compiled_args(), bufs["obs"], bufs["actions_d"],
                 bufs["actions_c"], bufs["log_probs"], bufs["values"], bufs["rewards"],
-                bufs["dones"], bufs["masks"], obs)
+                bufs["dones"], bufs["masks"], obs, env.node, env.tree_count, act_tree,
+                act_out, act_lse, act_value, act_count)
             t_rollout += time.perf_counter() - tr
             if status == MASKED:
                 raise RuntimeError("a masked depth was proposed")
