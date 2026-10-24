@@ -451,14 +451,15 @@ class FusedAgents:
             actions_c = np.zeros((n_agents, 1, 1), np.float32)
         has_masks = "masks" in rollout
         masks = rollout["masks"].numpy() if has_masks else np.zeros((n_agents, 1, 1), np.bool_)
-        gpu = _gpu_for(self, n)
-        if gpu is not None:
-            gpu.update(self, obs, actions_d, actions_c,
-                       np.ascontiguousarray(rollout["log_probs"].numpy(), np.float32),
-                       np.ascontiguousarray(rollout["advantages"].numpy(), np.float32),
-                       np.ascontiguousarray(rollout["returns"].numpy(), np.float32), masks,
-                       has_masks, orders, np.asarray(active))
-            return {}
+        device = _gpu_for(self, n)
+        if device is not None:
+            from ditrl.batch.gpu import try_update
+            if try_update(device, self, obs, actions_d, actions_c,
+                          np.ascontiguousarray(rollout["log_probs"].numpy(), np.float32),
+                          np.ascontiguousarray(rollout["advantages"].numpy(), np.float32),
+                          np.ascontiguousarray(rollout["returns"].numpy(), np.float32), masks,
+                          has_masks, orders, np.asarray(active)):
+                return {}
         update(self.pi_flat, self.vf_flat, self.log_std, self.pi_layout.sizes,
                self.pi_layout.offsets, self.vf_layout.sizes, self.vf_layout.offsets,
                self.m_pi, self.v_pi, self.m_vf, self.v_vf, self.m_ls, self.v_ls, self.adam_steps,
