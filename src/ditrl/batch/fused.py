@@ -167,130 +167,175 @@ def _backward(delta, x, flat, grad, sizes, offsets, buf, slot0, width, back, gw,
             delta = d
 
 
+@njit(cache=True)
+def _minibatch_grads(a, epoch, start, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets,
+                     obs, actions_d, actions_c, old_logp, adv_all, ret_all, masks, has_masks,
+                     continuous, orders, batch_size, clip_range, vf_coef, g_pi, g_vf, g_ls, x_ws,
+                     acts, back, gw, wt, delta_ws, advs_ws, std):
+    """The gradients of agent a for the minibatch at `start` of `epoch`, into g_pi, g_vf, g_ls
+    (the workspaces are the agent's)."""
+    n = orders.shape[2]
+    n_act = pi_sizes[-1]
+    n_obs = obs.shape[2]
+    width = max(pi_sizes.max(), vf_sizes.max())
+    vf_slot = pi_offsets.shape[0]
+    stop = min(start + batch_size, n)
+    bs = stop - start
+    idx = orders[a, epoch, start:stop]
+    x = view2d(x_ws, 0, bs, n_obs)
+    for i in range(bs):
+        x[i] = obs[a, idx[i]]
+    g_pi[:] = 0.0
+    g_vf[:] = 0.0
+    g_ls[:] = 0.0
+    # advantages normalized over the minibatch (unbiased standard deviation)
+    advs = advs_ws[:bs]
+    for i in range(bs):
+        advs[i] = adv_all[a, idx[i]]
+    if bs > 1:
+        # what advs.mean() gives inside a parallel function, where numba turns it into a
+        # reduction: a float64 sum in sample order, divided by the count
+        c = 0.0
+        for i in range(bs):
+            c += advs[i]
+        mean = c / bs
+        var = np.float32(0.0)
+        for i in range(bs):
+            var += (advs[i] - mean) ** 2
+        sd = np.sqrt(var / (bs - 1))
+        for i in range(bs):
+            advs[i] = (advs[i] - mean) / (sd + np.float32(1e-8))
+    # policy: log-probability of the stored action, its gradient wrt the head
+    out = _forward(x, pi[a], pi_sizes, pi_offsets, acts, 0, width)
+    delta = view2d(delta_ws, 0, bs, n_act)
+    for j in range(n_act):
+        std[j] = exp(log_std[a, j])
+    for i in range(bs):
+        k = idx[i]
+        if continuous:
+            lp = np.float32(0.0)
+            for j in range(n_act):
+                z = (actions_c[a, k, j] - out[i, j]) / std[j]
+                lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
+        else:
+            mx = np.float32(-3.0e38)
+            for j in range(n_act):
+                if has_masks and not masks[a, k, j]:
+                    out[i, j] = np.float32(-1e8)
+                mx = max(mx, out[i, j])
+            s = np.float32(0.0)
+            for j in range(n_act):
+                s += exp(out[i, j] - mx)
+            lse = mx + np.log(s)
+            lp = out[i, actions_d[a, k]] - lse
+        ratio = exp(lp - old_logp[a, k])
+        s1 = advs[i] * ratio
+        lo = np.float32(1.0 - clip_range)
+        hi = np.float32(1.0 + clip_range)
+        s2 = advs[i] * min(max(ratio, lo), hi)
+        # d(-mean(min(s1, s2)))/d logp: the unclipped branch passes the gradient
+        g = -advs[i] * ratio / bs if s1 <= s2 else np.float32(0.0)
+        if continuous:
+            for j in range(n_act):
+                diff = actions_c[a, k, j] - out[i, j]
+                delta[i, j] = g * diff / (std[j] * std[j])
+                g_ls[j] += g * (diff * diff / (std[j] * std[j]) - np.float32(1.0))
+        else:
+            for j in range(n_act):
+                p = exp(out[i, j] - lse)
+                onehot = np.float32(1.0) if j == actions_d[a, k] else np.float32(0.0)
+                delta[i, j] = g * (onehot - p)
+    _backward(delta, x, pi[a], g_pi, pi_sizes, pi_offsets, acts, 0, width, back, gw,
+              wt)
+    # value: vf_coef * mean((returns - values)^2)
+    values = _forward(x, vf[a], vf_sizes, vf_offsets, acts, vf_slot, width)
+    dv = view2d(delta_ws, 0, bs, 1)
+    for i in range(bs):
+        dv[i, 0] = np.float32(vf_coef * 2.0 / bs) * (values[i, 0] - ret_all[a, idx[i]])
+    _backward(dv, x, vf[a], g_vf, vf_sizes, vf_offsets, acts, vf_slot, width, back,
+              gw, wt)
+
+BLOCK = 4   # agents that go through their minibatches side by side
+
+
 @njit(parallel=True, cache=True)
 def update(pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets,
            m_pi, v_pi, m_vf, v_vf, m_ls, v_ls, adam_steps,
            obs, actions_d, actions_c, old_logp, adv_all, ret_all, masks, has_masks, continuous,
            orders, batch_size, clip_range, vf_coef, max_grad_norm, lr, eps, active):
     """n_epochs x minibatches of PPO for every active agent (orders[A, epochs, N] holds each
-    agent's sample order per epoch)."""
+    agent's sample order per epoch). Agents run in blocks of BLOCK: every agent of a block computes
+    its gradients as alone, and then the gradient norms of the block are summed in one loop, each
+    in parameter order, so that the additions of one agent do not wait for each other."""
     n_agents = pi.shape[0]
     n_epochs = orders.shape[1]
     n = orders.shape[2]
     b1, b2 = 0.9, 0.999
-    for a in prange(n_agents):
-        if not active[a]:
+    n_act = pi_sizes[-1]
+    n_obs = obs.shape[2]
+    rows = min(batch_size, n)
+    width = max(pi_sizes.max(), vf_sizes.max())
+    n_pi, n_vf, n_ls = pi.shape[1], vf.shape[1], log_std.shape[1]
+    for blk in prange((n_agents + BLOCK - 1) // BLOCK):
+        a0 = blk * BLOCK
+        g_pi = np.zeros((BLOCK, n_pi), np.float32)
+        g_vf = np.zeros((BLOCK, n_vf), np.float32)
+        g_ls = np.zeros((BLOCK, n_ls), np.float32)
+        # workspaces of the agents, for all their minibatches
+        x_ws = np.empty((BLOCK, rows * n_obs), np.float32)
+        acts = np.empty((BLOCK, 2 * pi_offsets.shape[0] * rows * width), np.float32)
+        back = np.empty((BLOCK, 2 * rows * width), np.float32)
+        gw = np.empty((BLOCK, width * width), np.float32)
+        wt = np.empty((BLOCK, width * width), np.float32)
+        delta_ws = np.empty((BLOCK, rows * width), np.float32)
+        advs_ws = np.empty((BLOCK, rows), np.float32)
+        std = np.empty((BLOCK, n_act), np.float32)
+        sq = np.zeros(BLOCK, np.float32)
+        on = np.zeros(BLOCK, np.bool_)
+        for q in range(BLOCK):
+            on[q] = a0 + q < n_agents and active[a0 + q]
+        if not on.any():
             continue
-        g_pi = np.empty(pi.shape[1], np.float32)
-        g_vf = np.empty(vf.shape[1], np.float32)
-        g_ls = np.empty(log_std.shape[1], np.float32)
-        n_act = pi_sizes[-1]
-        # workspaces of the agent, for all its minibatches
-        n_obs = obs.shape[2]
-        rows = min(batch_size, n)
-        width = max(pi_sizes.max(), vf_sizes.max())
-        x_ws = np.empty(rows * n_obs, np.float32)
-        acts = np.empty(2 * pi_offsets.shape[0] * rows * width, np.float32)
-        back = np.empty(2 * rows * width, np.float32)
-        gw = np.empty(width * width, np.float32)
-        wt = np.empty(width * width, np.float32)
-        delta_ws = np.empty(rows * width, np.float32)
-        advs_ws = np.empty(rows, np.float32)
-        std = np.empty(n_act, np.float32)
-        vf_slot = pi_offsets.shape[0]
         for epoch in range(n_epochs):
             for start in range(0, n, batch_size):
-                stop = min(start + batch_size, n)
-                bs = stop - start
-                idx = orders[a, epoch, start:stop]
-                x = view2d(x_ws, 0, bs, n_obs)
-                for i in range(bs):
-                    x[i] = obs[a, idx[i]]
-                g_pi[:] = 0.0
-                g_vf[:] = 0.0
-                g_ls[:] = 0.0
-                # advantages normalized over the minibatch (unbiased standard deviation)
-                advs = advs_ws[:bs]
-                for i in range(bs):
-                    advs[i] = adv_all[a, idx[i]]
-                if bs > 1:
-                    mean = advs.mean()
-                    var = np.float32(0.0)
-                    for i in range(bs):
-                        var += (advs[i] - mean) ** 2
-                    sd = np.sqrt(var / (bs - 1))
-                    for i in range(bs):
-                        advs[i] = (advs[i] - mean) / (sd + np.float32(1e-8))
-                # policy: log-probability of the stored action, its gradient wrt the head
-                out = _forward(x, pi[a], pi_sizes, pi_offsets, acts, 0, width)
-                delta = view2d(delta_ws, 0, bs, n_act)
-                for j in range(n_act):
-                    std[j] = exp(log_std[a, j])
-                for i in range(bs):
-                    k = idx[i]
-                    if continuous:
-                        lp = np.float32(0.0)
-                        for j in range(n_act):
-                            z = (actions_c[a, k, j] - out[i, j]) / std[j]
-                            lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
-                    else:
-                        mx = np.float32(-3.0e38)
-                        for j in range(n_act):
-                            if has_masks and not masks[a, k, j]:
-                                out[i, j] = np.float32(-1e8)
-                            mx = max(mx, out[i, j])
-                        s = np.float32(0.0)
-                        for j in range(n_act):
-                            s += exp(out[i, j] - mx)
-                        lse = mx + np.log(s)
-                        lp = out[i, actions_d[a, k]] - lse
-                    ratio = exp(lp - old_logp[a, k])
-                    s1 = advs[i] * ratio
-                    lo = np.float32(1.0 - clip_range)
-                    hi = np.float32(1.0 + clip_range)
-                    s2 = advs[i] * min(max(ratio, lo), hi)
-                    # d(-mean(min(s1, s2)))/d logp: the unclipped branch passes the gradient
-                    g = -advs[i] * ratio / bs if s1 <= s2 else np.float32(0.0)
-                    if continuous:
-                        for j in range(n_act):
-                            diff = actions_c[a, k, j] - out[i, j]
-                            delta[i, j] = g * diff / (std[j] * std[j])
-                            g_ls[j] += g * (diff * diff / (std[j] * std[j]) - np.float32(1.0))
-                    else:
-                        for j in range(n_act):
-                            p = exp(out[i, j] - lse)
-                            onehot = np.float32(1.0) if j == actions_d[a, k] else np.float32(0.0)
-                            delta[i, j] = g * (onehot - p)
-                _backward(delta, x, pi[a], g_pi, pi_sizes, pi_offsets, acts, 0, width, back, gw,
-                          wt)
-                # value: vf_coef * mean((returns - values)^2)
-                values = _forward(x, vf[a], vf_sizes, vf_offsets, acts, vf_slot, width)
-                dv = view2d(delta_ws, 0, bs, 1)
-                for i in range(bs):
-                    dv[i, 0] = np.float32(vf_coef * 2.0 / bs) * (values[i, 0] - ret_all[a, idx[i]])
-                _backward(dv, x, vf[a], g_vf, vf_sizes, vf_offsets, acts, vf_slot, width, back,
-                          gw, wt)
-                # one gradient norm over all parameters of the agent, clipped as torch does
-                sq = np.float32(0.0)
-                for j in range(g_pi.shape[0]):
-                    sq += g_pi[j] * g_pi[j]
-                for j in range(g_vf.shape[0]):
-                    sq += g_vf[j] * g_vf[j]
+                for q in range(BLOCK):
+                    if on[q]:
+                        _minibatch_grads(a0 + q, epoch, start, pi, vf, log_std, pi_sizes,
+                                         pi_offsets, vf_sizes, vf_offsets, obs, actions_d,
+                                         actions_c, old_logp, adv_all, ret_all, masks, has_masks,
+                                         continuous, orders, batch_size, clip_range, vf_coef,
+                                         g_pi[q], g_vf[q], g_ls[q], x_ws[q], acts[q], back[q],
+                                         gw[q], wt[q], delta_ws[q], advs_ws[q], std[q])
+                # one gradient norm over all parameters of each agent, clipped as torch does
+                for q in range(BLOCK):
+                    sq[q] = np.float32(0.0)
+                for j in range(n_pi):
+                    for q in range(BLOCK):
+                        sq[q] += g_pi[q, j] * g_pi[q, j]
+                for j in range(n_vf):
+                    for q in range(BLOCK):
+                        sq[q] += g_vf[q, j] * g_vf[q, j]
                 if continuous:
-                    for j in range(g_ls.shape[0]):
-                        sq += g_ls[j] * g_ls[j]
-                coef = min(np.float32(max_grad_norm) / (np.sqrt(sq) + np.float32(1e-6)),
-                           np.float32(1.0))
-                adam_steps[a] += 1
-                t = adam_steps[a]
-                bias1 = 1.0 - b1 ** t
-                bias2 = 1.0 - b2 ** t
-                step_size = np.float32(lr / bias1)
-                root2 = np.float32(math.sqrt(bias2))
-                _adam(pi[a], g_pi, m_pi[a], v_pi[a], coef, b1, b2, step_size, root2, eps)
-                _adam(vf[a], g_vf, m_vf[a], v_vf[a], coef, b1, b2, step_size, root2, eps)
-                if continuous:
-                    _adam(log_std[a], g_ls, m_ls[a], v_ls[a], coef, b1, b2, step_size, root2, eps)
+                    for j in range(n_ls):
+                        for q in range(BLOCK):
+                            sq[q] += g_ls[q, j] * g_ls[q, j]
+                for q in range(BLOCK):
+                    if not on[q]:
+                        continue
+                    a = a0 + q
+                    coef = min(np.float32(max_grad_norm) / (np.sqrt(sq[q]) + np.float32(1e-6)),
+                               np.float32(1.0))
+                    adam_steps[a] += 1
+                    t = adam_steps[a]
+                    bias1 = 1.0 - b1 ** t
+                    bias2 = 1.0 - b2 ** t
+                    step_size = np.float32(lr / bias1)
+                    root2 = np.float32(math.sqrt(bias2))
+                    _adam(pi[a], g_pi[q], m_pi[a], v_pi[a], coef, b1, b2, step_size, root2, eps)
+                    _adam(vf[a], g_vf[q], m_vf[a], v_vf[a], coef, b1, b2, step_size, root2, eps)
+                    if continuous:
+                        _adam(log_std[a], g_ls[q], m_ls[a], v_ls[a], coef, b1, b2, step_size,
+                              root2, eps)
 
 
 @njit(cache=True, error_model="numpy")
