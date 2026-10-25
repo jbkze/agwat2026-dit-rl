@@ -384,6 +384,106 @@ def dot_tn(a, d, out):
         np.dot(a.T, d, out)
 
 
+def _transpose_masks(bit):
+    """Shuffle masks of one round of a 16 x 16 transpose: rows i (bit clear) and i + bit (set)
+    exchange the elements whose row and column differ in that bit of their index."""
+    low = [c if not c & bit else LANES + c - bit for c in range(LANES)]
+    high = [c + bit if not c & bit else LANES + c for c in range(LANES)]
+    return low, high
+
+
+@intrinsic
+def _transpose(typingctx, w, wt):
+    """wt[:k, :m] = w[:m, :k].T for C-contiguous float32 matrices, in 16 x 16 tiles: 16 rows
+    loaded (masked at the edges), four rounds of two-register shuffles, 16 rows stored."""
+    f32 = types.float32
+    if not all(isinstance(t, types.Array) and t.ndim == 2 and t.dtype == f32 and t.layout == "C"
+               for t in (w, wt)):
+        return None
+    sig = types.void(w, wt)
+
+    def codegen(context, builder, signature, args):
+        i1, i32, i64 = ir.IntType(1), ir.IntType(32), ir.IntType(64)
+        vec = ir.VectorType(ir.FloatType(), LANES)
+        vmask = ir.VectorType(i1, LANES)
+        vptr = vec.as_pointer()
+        mod = builder.module
+        load_m = cgutils.get_or_insert_function(
+            mod, ir.FunctionType(vec, [vptr, i32, vmask, vec]), "llvm.masked.load.v16f32.p0v16f32")
+        store_m = cgutils.get_or_insert_function(
+            mod, ir.FunctionType(ir.VoidType(), [vec, vptr, i32, vmask]),
+            "llvm.masked.store.v16f32.p0v16f32")
+        src = context.make_array(signature.args[0])(context, builder, args[0])
+        dst = context.make_array(signature.args[1])(context, builder, args[1])
+        m, k = cgutils.unpack_tuple(builder, src.shape)
+        ld_dst = cgutils.unpack_tuple(builder, dst.shape)[1]
+        zero = ir.Constant(vec, [0.0] * LANES)
+        lanes = ir.Constant(ir.VectorType(i64, LANES), list(range(LANES)))
+        align = ir.Constant(i32, 4)
+        rounds = [(bit, _transpose_masks(bit)) for bit in (8, 4, 2, 1)]
+        vidx = ir.VectorType(i32, LANES)
+
+        def const(v):
+            return ir.Constant(i64, v)
+
+        def splat(x):
+            v = builder.insert_element(ir.Constant(ir.VectorType(i64, LANES), ir.Undefined), x,
+                                       ir.Constant(i32, 0))
+            return builder.shuffle_vector(v, v, ir.Constant(ir.VectorType(i32, LANES), [0] * LANES))
+
+        def tiles(size):
+            return builder.udiv(builder.add(size, const(LANES - 1)), const(LANES))
+
+        none = ir.Constant(vmask, [0] * LANES)
+
+        def tile(r0, c0, cols_in_src, cols_in_dst):
+            """The tile at row r0, column c0 of w; masks None: a full tile."""
+            rows = []
+            for q in range(LANES):   # row r0 + q of w, columns c0 ..
+                r = builder.add(r0, const(q))
+                p = builder.bitcast(builder.gep(src.data, [builder.add(builder.mul(r, k), c0)]),
+                                    vptr)
+                if cols_in_src is None:
+                    rows.append(builder.load(p, align=4))
+                else:
+                    mask = builder.select(builder.icmp_unsigned("<", r, m), cols_in_src, none)
+                    rows.append(builder.call(load_m, [p, align, mask, zero]))
+            for bit, (low, high) in rounds:
+                out = list(rows)
+                for i in range(LANES):
+                    if not i & bit:
+                        a, b = rows[i], rows[i + bit]
+                        out[i] = builder.shuffle_vector(a, b, ir.Constant(vidx, low))
+                        out[i + bit] = builder.shuffle_vector(a, b, ir.Constant(vidx, high))
+                rows = out
+            for q in range(LANES):   # row c0 + q of wt, columns r0 ..
+                c = builder.add(c0, const(q))
+                p = builder.bitcast(builder.gep(dst.data, [builder.add(builder.mul(c, ld_dst), r0)]),
+                                    vptr)
+                if cols_in_dst is None:
+                    builder.store(rows[q], p, align=4)
+                else:
+                    mask = builder.select(builder.icmp_unsigned("<", c, k), cols_in_dst, none)
+                    builder.call(store_m, [rows[q], p, align, mask])
+
+        with cgutils.for_range(builder, tiles(m)) as tr:
+            r0 = builder.mul(tr.index, const(LANES))
+            cols_in_dst = builder.icmp_unsigned("<", lanes, splat(builder.sub(m, r0)))
+            with cgutils.for_range(builder, tiles(k)) as tc:
+                c0 = builder.mul(tc.index, const(LANES))
+                inside = builder.and_(
+                    builder.icmp_unsigned(">=", builder.sub(m, r0), const(LANES)),
+                    builder.icmp_unsigned(">=", builder.sub(k, c0), const(LANES)))
+                with builder.if_else(inside) as (whole, edge):
+                    with whole:   # plain loads and stores, which a later load can forward from
+                        tile(r0, c0, None, None)
+                    with edge:
+                        tile(r0, c0, builder.icmp_unsigned("<", lanes, splat(builder.sub(k, c0))),
+                             cols_in_dst)
+        return context.get_dummy_value()
+    return sig, codegen
+
+
 @njit(cache=True)
 def dot_nt(d, w, wt, out):
     """out[n, m] = np.dot(d[n, k], w[m, k].T) with the bits of numba's BLAS call; wt[k, m] is
@@ -391,9 +491,7 @@ def dot_nt(d, w, wt, out):
     n, k = d.shape
     m = w.shape[0]
     if n > 1 and m > 1 and k <= 256 and (k < 32 or n * m > 1200):
-        for p in range(k):
-            for j in range(m):
-                wt[p, j] = w[j, p]
+        _transpose(w, wt)
         matmul(d, wt, out)
     else:
         np.dot(d, w.T, out)
