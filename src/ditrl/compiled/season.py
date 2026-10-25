@@ -51,25 +51,26 @@ OUTPUT_COLUMNS = (15, 16, 17, 8)  # columns of the fork's daily tables, for 12 c
 FINAL_COLUMNS = ("dry_yield", "fresh_yield", "yield_potential", "irrigation", "harvest_step")
 
 
-# --- profile tuple with the season's own cumulative depths --------------------------------------
-def profile_record(prof) -> np.ndarray:
-    """The fork's soil profile tuple as one record (in an array of length 1), one field per array.
+# --- the site's arrays, and the profile tuple with the season's own cumulative depths ----------
+def site_record(prof, **arrays) -> np.ndarray:
+    """The arrays of the fork's soil profile tuple and the other `arrays` of a site as one record
+    (in an array of length 1), one field per array.
 
     For an array that comes from Python, the compiled code calls numba's reference counting each
-    time the array is passed on or taken out of the tuple; views of a record's fields need none.
+    time the array is passed on or taken out of a tuple; views of a record's fields need none.
     With the profile as views of this record, the code of `_day` holds 18 calls of NRT_incref
     and 26 of NRT_decref instead of 92 and 100, and a day takes about 30 % fewer cycles."""
-    record = np.zeros(1, [(name, getattr(prof, name).dtype, getattr(prof, name).shape)
-                          for name in SoilProfileNT._fields])
-    for name in SoilProfileNT._fields:
-        record[0][name] = getattr(prof, name)
+    arrays = {**{name: getattr(prof, name) for name in SoilProfileNT._fields}, **arrays}
+    record = np.zeros(1, [(name, value.dtype, value.shape) for name, value in arrays.items()])
+    for name, value in arrays.items():
+        record[0][name] = value
     return record
 
 
 @njit(cache=True)
 def with_dzsum(p, dzsum):
-    """The soil profile of the record `p` (profile_record) as the fork's tuple, with its
-    cumulative depths replaced by `dzsum`."""
+    """The soil profile of the record `p` (site_record) as the fork's tuple, with its cumulative
+    depths replaced by `dzsum`."""
     return SoilProfileNT(p.Comp[:], p.dz[:], p.Layer[:], dzsum, p.th_fc[:], p.th_s[:],
                          p.th_wp[:], p.Ksat[:], p.Penetrability[:], p.th_dry[:], p.tau[:],
                          p.zBot[:], p.z_top[:], p.zMid[:], p.th_fc_Adj[:], p.aCR[:], p.bCR[:])
@@ -94,9 +95,9 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     precipitation = weather[2]
     et0 = weather[3]
     (z_top, n_comp, soil_cn, adj_cn, z_cn, z_germ, evap_z_min, evap_z_max, rew, kex, fwcc,
-     f_wrel_exp, f_evap, cn_weights) = soil
-    (irr_method, smt, app_eff, max_irr, irr_interval, schedule, max_irr_season, wet_surf,
-     net_irr_smt) = irr
+     f_wrel_exp, f_evap) = soil
+    irr_method, app_eff, max_irr, irr_interval, max_irr_season, wet_surf, net_irr_smt = irr
+    site = prof0[0]  # the site's arrays (site_record)
 
     growing_season = in_window and (not s.crop_mature) and (not s.crop_dead)
     if growing_season:
@@ -127,7 +128,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     th = s.th[:]
     th_fc_adj = s.th_fc_Adj[:]
     dzsum = s.dzsum[:]
-    prof = with_dzsum(prof0[0], dzsum)
+    prof = with_dzsum(site, dzsum)
 
     # 2. root development (1. groundwater table: none)
     z_root = root_development(
@@ -146,15 +147,16 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     # 5. surface runoff (may cap dzsum in place, as the fork does)
     runoff, infl, day_submerged = rainfall_partition(
         precipitation, th, s.day_submerged, sr_inhb, bunds, z_bund, cn, cn_bot, cn_top, adj_cn,
-        z_cn, n_comp, dzsum, cn_weights, prof.th_wp, prof.th_fc)
+        z_cn, n_comp, dzsum, site.cn_weights[:], prof.th_wp, prof.th_fc)
     s.day_submerged = day_submerged
     # the root zone of the day: every later step reads it with the same root depth and profile
     rzs = root_zone_static_cached(prof, s.z_root, z_top, c.Zmin, c.Aer, rz_row.row[:])
     # 6. irrigation
     depletion, taw, irr_cum, irr_today = irrigation(
-        irr_method, smt, app_eff, max_irr, irr_interval, schedule, depth, max_irr_season,
-        s.growth_stage, s.irr_cum, s.e_pot, s.t_pot, s.z_root, th, s.dap, s.time_step_counter,
-        c.Zmin, c.Aer, prof, z_top, growing_season, precipitation, runoff, rzs)
+        irr_method, site.SMT[:], app_eff, max_irr, irr_interval, site.Schedule[:], depth,
+        max_irr_season, s.growth_stage, s.irr_cum, s.e_pot, s.t_pot, s.z_root, th, s.dap,
+        s.time_step_counter, c.Zmin, c.Aer, prof, z_top, growing_season, precipitation, runoff,
+        rzs)
     s.depletion = depletion
     s.taw = taw
     s.irr_cum = irr_cum
@@ -525,17 +527,19 @@ def _site_setup(model) -> dict:
     p = model._param_struct
     soil, im = p.Soil, p.IrrMngt
     return {
-        "prof": profile_record(soil.Profile),
+        # SeasonBatch.prof: the profile and every other array of the site, as one record
+        "prof": site_record(soil.Profile,
+                            cn_weights=compartment_weights(soil.Profile.dzsum, float(soil.z_cn)),
+                            SMT=np.asarray(im.SMT, float), Schedule=np.asarray(im.Schedule, float)),
         "soil": (float(soil.z_top), int(soil.nComp), float(soil.cn), float(soil.adj_cn),
                  float(soil.z_cn), float(soil.z_germ), float(soil.evap_z_min),
                  float(soil.evap_z_max), float(soil.rew), float(soil.kex), float(soil.fwcc),
-                 float(soil.f_wrel_exp), float(soil.f_evap),
-                 compartment_weights(soil.Profile.dzsum, float(soil.z_cn))),
+                 float(soil.f_wrel_exp), float(soil.f_evap)),
         "field_season": _field(p.FieldMngt, soil),
         "field_fallow": _field(p.FallowFieldMngt, soil),
-        "irr": (int(im.irrigation_method), np.asarray(im.SMT, float), float(im.AppEff),
-                float(im.MaxIrr), int(im.IrrInterval), np.asarray(im.Schedule, float),
-                float(im.MaxIrrSeason), float(im.WetSurf), float(im.NetIrrSMT)),
+        "irr": (int(im.irrigation_method), float(im.AppEff), float(im.MaxIrr),
+                int(im.IrrInterval), float(im.MaxIrrSeason), float(im.WetSurf),
+                float(im.NetIrrSMT)),
         "evap_time_steps": int(model._clock_struct.evap_time_steps),
     }
 
