@@ -8,6 +8,11 @@ C library's pow, as np.power does.
 
 The fork also computes a root density factor (rCor) but does not return it, so the port leaves it
 out, together with the arguments only that factor needs (SxTop, SxBot, Tpot).
+
+The fork computes the starting depth, the start and the exponent of the growth curve, the shape
+term of the stress on expansion and the soil layer that the roots reach first every day, although
+they depend on crop and profile parameters only. The port takes them from `root_constants`,
+computed once with the same operations, so they are the same bits.
 """
 
 import numpy as np
@@ -15,6 +20,7 @@ from numba import b1, f8, i8, njit
 
 from ditrl.compiled.germination import first_at_least
 from ditrl.compiled.pyfloat import c_pow, numpy_round, numpy_sum
+from ditrl.compiled.water_stress import stress_constants
 
 PROFILE = f8[:]  # one value per soil compartment
 LAYERS = i8[:]   # soil layer of each compartment, numbered from 1
@@ -69,10 +75,36 @@ def _first_compartment(layer, layeri):
     raise IndexError("soil layer without compartments")
 
 
-# Argument types in the order of the fork's function, with the crop and the profile unpacked.
+@njit((f8, f8, f8, f8, f8, LAYERS, PROFILE), cache=True, error_model="numpy")
+def root_constants(zmin, pct_zmin, emergence, fshape_r, fshape_ex, layer, dz):
+    """The values of root_development that depend on crop and profile parameters only: the root
+    depth at the start (m), the start of the growth curve, its exponent, exp(fshape_ex) - 1, the
+    number of soil layers, and the first layer whose bottom lies below the minimum root depth,
+    with the depth of that bottom (m) and the layer's first compartment."""
+    z_ini = zmin * (pct_zmin / 100)
+    t0 = np.rint(emergence / 2)  # CPython's round(x) without digits, halfway cases to even
+    exponent = 1 / fshape_r
+    exp_fshape_ex = np.exp(fshape_ex) - 1
+    n_layer = _number_of_layers(layer)
+    layeri = 1
+    z_soil = _layer_thickness(layer, dz, layeri)
+    while (numpy_round(z_soil, 2) <= zmin) and (layeri < n_layer):
+        layeri = layeri + 1
+        z_soil = z_soil + _layer_thickness(layer, dz, layeri)
+    return (z_ini, t0, exponent, exp_fshape_ex, n_layer, layeri, z_soil,
+            _first_compartment(layer, layeri))
+
+
+# Argument types in the order of the fork's function, with the crop and the profile unpacked and
+# the values of root_constants in place of PctZmin, Emergence and fshape_r.
 SIGNATURE = (
-    f8, i8, f8, f8, f8, f8, f8, f8, f8[:], f8[:],        # crop: Zmin .. fshape_w
+    f8, i8, f8, f8, f8, f8, f8, f8, f8,                   # crop: Zmin, CalendarType, z_ini, t0,
+                                                          #   MaxRooting, Zmax, exponent,
+                                                          #   fshape_ex, exp(fshape_ex) - 1
+    f8[:], f8[:], f8[:],                                  # crop: p_up, fshape_w, exp(fshape_w) - 1
     LAYERS, PROFILE, PROFILE, PROFILE, PROFILE, PROFILE,  # profile: Layer, dz, dzsum, Penetrability, th_fc, th_wp
+    i8, i8, f8, i8,                                       # layers: number, first one below Zmin,
+                                                          #   its bottom, its first compartment
     f8, f8, f8, f8, f8, f8, f8[:], f8, f8, b1, f8,        # state: DAP .. Germination, zGW
     f8, b1, i8,                                           # gdd, growing season, water table
 )
@@ -80,9 +112,10 @@ SIGNATURE = (
 
 @njit(f8(*SIGNATURE), cache=True, error_model="numpy")
 def root_development(
-    zmin, calendar_type, pct_zmin, emergence, max_rooting, zmax, fshape_r, fshape_ex,
-    p_up, fshape_w,
+    zmin, calendar_type, z_ini, t0, max_rooting, zmax, exponent, fshape_ex, exp_fshape_ex,
+    p_up, fshape_w, exp_fshape_w,
     layer, dz, dzsum, penetrability, th_fc, th_wp,
+    n_layer, layer_zmin, z_soil_zmin, comp_zmin,
     dap, z_root, delayed_cds, gdd_cum, delayed_gdds, tr_ratio, th, cc, cc_ns, germinated, z_gw,
     gdd, growing_season, water_table_presence,
 ):
@@ -101,8 +134,6 @@ def root_development(
         else:  # calendar type 2; the fork fails on any other type
             t_adj = gdd_cum - delayed_gdds
 
-        z_ini = zmin * (pct_zmin / 100)
-        t0 = np.rint(emergence / 2)  # CPython's round(x) without digits, halfway cases to even
         tmax = max_rooting
         if calendar_type == 1:
             t_old = t_adj - 1
@@ -116,7 +147,7 @@ def root_development(
             zr_old = z_ini
         else:
             x = (t_old - t0) / (tmax - t0)
-            zr_old = z_ini + (zmax - z_ini) * c_pow(x, 1 / fshape_r)
+            zr_old = z_ini + (zmax - z_ini) * c_pow(x, exponent)
         if zr_old < zmin:
             zr_old = zmin
 
@@ -127,20 +158,16 @@ def root_development(
             zr = z_ini
         else:
             x = (t_adj - t0) / (tmax - t0)
-            zr = z_ini + (zmax - z_ini) * c_pow(x, 1 / fshape_r)
+            zr = z_ini + (zmax - z_ini) * c_pow(x, exponent)
         if zr < zmin:
             zr = zmin
         d_zr = zr - zr_old
 
-        # restrictive soil layers slow the expansion
+        # restrictive soil layers slow the expansion, from the first layer below Zmin on
         if zr > zmin:
-            n_layer = _number_of_layers(layer)  # the fork counts them before, but needs them here
-            layeri = 1
-            z_soil = _layer_thickness(layer, dz, layeri)
-            while (numpy_round(z_soil, 2) <= zmin) and (layeri < n_layer):
-                layeri = layeri + 1
-                z_soil = z_soil + _layer_thickness(layer, dz, layeri)
-            layer_comp = _first_compartment(layer, layeri)
+            layeri = layer_zmin
+            z_soil = z_soil_zmin
+            layer_comp = comp_zmin
             zr_adj = zmin
             zr_remain = zr - zmin
             delta_z = z_soil - zmin
@@ -168,7 +195,7 @@ def root_development(
             if fshape_ex >= 0:
                 d_zr = d_zr * tr_ratio
             else:
-                f_adj = (np.exp(tr_ratio * fshape_ex) - 1) / (np.exp(fshape_ex) - 1)
+                f_adj = (np.exp(tr_ratio * fshape_ex) - 1) / exp_fshape_ex
                 d_zr = d_zr * f_adj
 
         # dry soil at the expansion front slows or stops the expansion
@@ -184,7 +211,7 @@ def root_development(
                 else:
                     w_rel = (th_fc[idx] - th[idx]) / taw_prof
                     d_rel = 1 - ((1 - w_rel) / (1 - p_zexp))
-                    ks = 1 - ((np.exp(d_rel * fshape_w[1]) - 1) / (np.exp(fshape_w[1]) - 1))
+                    ks = 1 - ((np.exp(d_rel * fshape_w[1]) - 1) / exp_fshape_w[1])
                     d_zr = d_zr * ks
 
         # no expansion after early senescence or before germination
@@ -210,12 +237,18 @@ def call_from_fork(Crop, prof, NewCond_DAP, NewCond_Zroot, NewCond_DelayedCDs, N
                    NewCond_DelayedGDDs, NewCond_TrRatio, NewCond_th, NewCond_CC, NewCond_CC_NS,
                    NewCond_Germination, NewCond_rCor, NewCond_Tpot, NewCond_zGW, gdd,
                    growing_season, water_table_presence):
-    """Drop-in replacement with the fork's arguments: unpacks the crop and the profile and returns
-    the depth as a float in the season and as the integer 0 outside it, as the fork does."""
+    """Drop-in replacement with the fork's arguments: computes the root_constants, unpacks the
+    crop and the profile and returns the depth as a float in the season and as the integer 0
+    outside it, as the fork does."""
+    (z_ini, t0, exponent, exp_fshape_ex, n_layer, layer_zmin, z_soil_zmin,
+     comp_zmin) = root_constants(Crop.Zmin, Crop.PctZmin, Crop.Emergence, Crop.fshape_r,
+                                 Crop.fshape_ex, prof.Layer, prof.dz)
     z_root = root_development(
-        Crop.Zmin, Crop.CalendarType, Crop.PctZmin, Crop.Emergence, Crop.MaxRooting, Crop.Zmax,
-        Crop.fshape_r, Crop.fshape_ex, Crop.p_up, Crop.fshape_w,
+        Crop.Zmin, Crop.CalendarType, z_ini, t0, Crop.MaxRooting, Crop.Zmax, exponent,
+        Crop.fshape_ex, exp_fshape_ex, Crop.p_up, Crop.fshape_w,
+        stress_constants(Crop.p_up, Crop.p_lo, Crop.fshape_w)[2],
         prof.Layer, prof.dz, prof.dzsum, prof.Penetrability, prof.th_fc, prof.th_wp,
+        n_layer, layer_zmin, z_soil_zmin, comp_zmin,
         NewCond_DAP, NewCond_Zroot, NewCond_DelayedCDs, NewCond_GDDcum, NewCond_DelayedGDDs,
         NewCond_TrRatio, NewCond_th, NewCond_CC, NewCond_CC_NS, NewCond_Germination, NewCond_zGW,
         gdd, growing_season, water_table_presence)

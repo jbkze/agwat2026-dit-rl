@@ -29,7 +29,7 @@ from ditrl.compiled.infiltration import infiltration
 from ditrl.compiled.irrigation import irrigation
 from ditrl.compiled.rainfall_partition import (compartment_weights, curve_number,
                                                rainfall_partition)
-from ditrl.compiled.root_development import root_development
+from ditrl.compiled.root_development import root_constants, root_development
 from ditrl.compiled.soil_evaporation import soil_evaporation
 from ditrl.compiled.transpiration import transpiration
 from ditrl.compiled.water_stress import stress_constants
@@ -45,8 +45,6 @@ BOOL_FIELDS = ("crop_dead", "crop_mature", "germination", "growing_season", "har
 INT_FIELDS = ("dap", "delayed_cds", "day_submerged", "age_days", "age_days_ns", "aer_days",
               "growth_stage", "time_step_counter")
 EXTRA_FIELDS = ("dzsum",)  # cumulative depths of the profile, capped on the first rainy day
-# fields of the crop that the fork does not have: water_stress.stress_constants of the thresholds
-CROP_EXTRA_FIELDS = ("log_p_up", "log_p_lo", "exp_fshape_w")
 
 OUTPUT_TABLES = ("water_storage", "water_flux", "crop_growth", "water_stress")
 OUTPUT_COLUMNS = (15, 16, 17, 8)  # columns of the fork's daily tables, for 12 compartments
@@ -117,11 +115,12 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
 
     # 2. root development (1. groundwater table: none)
     z_root = root_development(
-        c.Zmin, c.CalendarType, c.PctZmin, c.Emergence, c.MaxRooting, c.Zmax, c.fshape_r,
-        c.fshape_ex, c.p_up, c.fshape_w, prof.Layer, prof.dz, prof.dzsum, prof.Penetrability,
-        prof.th_fc, prof.th_wp, s.dap, s.z_root, s.delayed_cds, s.gdd_cum, s.delayed_gdds,
-        s.tr_ratio, th, s.canopy_cover, s.canopy_cover_ns, s.germination, s.z_gw, gdd,
-        growing_season, NO_WATER_TABLE)
+        c.Zmin, c.CalendarType, c.root_z_ini, c.root_t0, c.MaxRooting, c.Zmax, c.root_exponent,
+        c.fshape_ex, c.root_exp_fshape_ex, c.p_up, c.fshape_w, c.exp_fshape_w, prof.Layer,
+        prof.dz, prof.dzsum, prof.Penetrability, prof.th_fc, prof.th_wp, c.root_n_layer,
+        c.root_layer, c.root_z_soil, c.root_comp, s.dap, s.z_root, s.delayed_cds, s.gdd_cum,
+        s.delayed_gdds, s.tr_ratio, th, s.canopy_cover, s.canopy_cover_ns, s.germination, s.z_gw,
+        gdd, growing_season, NO_WATER_TABLE)
     s.z_root = z_root if growing_season else 0.0
     pre_irr = 0.0  # 3. pre-irrigation: only with net irrigation (method 4)
 
@@ -440,10 +439,26 @@ def _crop_tuple(model) -> CropStructNT:
     return CropStructNT(**args)
 
 
-def _crop_dtype(crop: CropStructNT) -> list:
+def _crop_constants(crop: CropStructNT, prof) -> dict:
+    """Values that depend on crop and profile parameters only, which the daily step would
+    otherwise compute every day (water_stress.stress_constants, root_development.root_constants).
+    They are fields of the crop record that the fork's crop does not have."""
+    log_p_up, log_p_lo, exp_fshape_w = stress_constants(
+        np.asarray(crop.p_up, np.float64), np.asarray(crop.p_lo, np.float64),
+        np.asarray(crop.fshape_w, np.float64))
+    (z_ini, t0, exponent, exp_fshape_ex, n_layer, layer, z_soil, comp) = root_constants(
+        float(crop.Zmin), float(crop.PctZmin), float(crop.Emergence), float(crop.fshape_r),
+        float(crop.fshape_ex), prof.Layer, prof.dz)
+    return {"log_p_up": log_p_up, "log_p_lo": log_p_lo, "exp_fshape_w": exp_fshape_w,
+            "root_z_ini": z_ini, "root_t0": t0, "root_exponent": exponent,
+            "root_exp_fshape_ex": exp_fshape_ex, "root_n_layer": n_layer, "root_layer": layer,
+            "root_z_soil": z_soil, "root_comp": comp}
+
+
+def _crop_dtype(crop: CropStructNT, prof) -> list:
     fields = []
-    for key in CropStructNT._fields:
-        value = getattr(crop, key)
+    values = [(key, getattr(crop, key)) for key in CropStructNT._fields]
+    for key, value in values + list(_crop_constants(crop, prof).items()):
         if value is None or isinstance(value, str):
             continue
         arr = np.asarray(value)
@@ -453,7 +468,6 @@ def _crop_dtype(crop: CropStructNT) -> list:
             fields.append((key, np.int64, arr.shape))
         elif arr.dtype.kind == "f":
             fields.append((key, np.float64, arr.shape))
-    fields += [(key, np.float64, np.shape(crop.p_up)) for key in CROP_EXTRA_FIELDS]
     return [(name, dtype) if shape == () else (name, dtype, shape) for name, dtype, shape in fields]
 
 
@@ -523,13 +537,10 @@ def _season_arrays(model, state_dtype, crop_dtype) -> dict[str, np.ndarray]:
             _exact_copy(state[0], key, value)
     state[0]["dzsum"] = model._param_struct.Soil.Profile.dzsum
     crop_nt = _crop_tuple(model)
+    constants = _crop_constants(crop_nt, model._param_struct.Soil.Profile)
     crop = np.zeros(1, crop_dtype)
     for key in crop.dtype.names:
-        if key not in CROP_EXTRA_FIELDS:
-            _exact_copy(crop[0], key, getattr(crop_nt, key))
-    constants = stress_constants(crop[0]["p_up"], crop[0]["p_lo"], crop[0]["fshape_w"])
-    for key, value in zip(CROP_EXTRA_FIELDS, constants):
-        crop[0][key] = value
+        _exact_copy(crop[0], key, constants[key] if key in constants else getattr(crop_nt, key))
     arrays = {
         "state": state,
         "crop": crop,
@@ -580,7 +591,7 @@ class StartStates:
                 dzsum = model._param_struct.Soil.Profile.dzsum
                 self._dtypes = (_state_dtype(model._init_cond)
                                 + [("dzsum", np.float64, dzsum.shape)],
-                                _crop_dtype(_crop_tuple(model)))
+                                _crop_dtype(_crop_tuple(model), model._param_struct.Soil.Profile))
             _check(model, self._first)
             self._seasons[year] = _season_arrays(model, *self._dtypes)
         return self._seasons[year]
