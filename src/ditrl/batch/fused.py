@@ -57,6 +57,11 @@ def _libm_exp(x):
     return np.exp(x)
 
 
+@njit(cache=True, inline="always")
+def _libm_log(x):
+    return np.log(x)
+
+
 @njit(cache=True)
 def _fastmath_mismatches(x, wide):
     """Values of x for which ditrl.batch.fastmath's tanh (also its 16-wide form, if `wide`) or exp
@@ -70,7 +75,8 @@ def _fastmath_mismatches(x, wide):
     for i in range(x.size):
         want = np.tanh(x[i])
         if (fastmath._differ(t[i], want) or (wide and fastmath._differ(v[i], want))
-                or fastmath._differ(fastmath.exp32(x[i]), np.exp(x[i]))):
+                or fastmath._differ(fastmath.exp32(x[i]), np.exp(x[i]))
+                or fastmath._differ(fastmath.log32(x[i]), np.log(x[i]))):
             bad += 1
     return bad
 
@@ -98,6 +104,7 @@ elif fastmath.HAS_AVX512:   # 16 values per register, the same bits (fastmath.ta
 else:
     tanh_into = fastmath.tanh32_into
 exp = fastmath.exp32 if FASTMATH else _libm_exp
+log = fastmath.log32 if FASTMATH else _libm_log
 
 
 @njit(cache=True)
@@ -226,7 +233,7 @@ def _minibatch_grads(a, epoch, start, pi, vf, log_std, pi_sizes, pi_offsets, vf_
             s = np.float32(0.0)
             for j in range(n_act):
                 s += exp(out[i, j] - mx)
-            lse = mx + np.log(s)
+            lse = mx + log(s)
             lp = out[i, actions_d[a, k]] - lse
         ratio = exp(lp - old_logp[a, k])
         s1 = advs[i] * ratio
@@ -561,7 +568,7 @@ def act_agent(a, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, ob
             s = np.float32(0.0)
             for j in range(n_act):
                 s += exp(out[i, j] - mx)
-            lse = mx + np.log(s)
+            lse = mx + log(s)
             if deterministic:
                 pick = 0
                 for j in range(1, n_act):
@@ -608,7 +615,7 @@ def policy_row(a, pi, vf, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks
         s = np.float32(0.0)
         for j in range(n_act):
             s += exp(out[0, j] - mx)
-        lse = mx + np.log(s)
+        lse = mx + log(s)
     for j in range(n_act):
         out_row[j] = out[0, j]
     return lse, v[0, 0]
