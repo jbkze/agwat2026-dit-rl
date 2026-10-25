@@ -76,6 +76,13 @@ def with_dzsum(p, dzsum):
                          p.zBot[:], p.z_top[:], p.zMid[:], p.th_fc_Adj[:], p.aCR[:], p.bCR[:])
 
 
+@njit(cache=True, inline="always")
+def _copy_into(dst, src):
+    """dst[:] = src[:] for 1-D arrays of one length, as a plain loop."""
+    for i in range(dst.shape[0]):
+        dst[i] = src[i]
+
+
 assert SoilProfileNT._fields == (
     "Comp", "dz", "Layer", "dzsum", "th_fc", "th_s", "th_wp", "Ksat", "Penetrability", "th_dry",
     "tau", "zBot", "z_top", "zMid", "th_fc_Adj", "aCR", "bCR"), "the fork's profile tuple changed"
@@ -123,8 +130,9 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     s.temp_min = temp_min
     s.et0 = et0
 
-    # views of the state's arrays ([:] gives the array type the ports take), no copies: th and
-    # th_fc_adj are only read until drainage returns a new th, and the runoff caps dzsum in place
+    # views of the state's arrays ([:] gives the array type the ports take), no copies: th is
+    # read until drainage and infiltration return new water contents, which are copied into it,
+    # th_fc_adj is only read, and the runoff caps dzsum in place
     th = s.th[:]
     th_fc_adj = s.th_fc_Adj[:]
     dzsum = s.dzsum[:]
@@ -141,9 +149,11 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     s.z_root = z_root if growing_season else 0.0
     pre_irr = 0.0  # 3. pre-irrigation: only with net irrigation (method 4)
 
-    # 4. drainage
-    th, deep_perc, flux_out = drainage(th, th_fc_adj, prof.th_fc, prof.th_s, prof.tau, prof.dz,
-                                       prof.dzsum, prof.Ksat)
+    # 4. drainage (its new water contents go into the state's array, whose views need no
+    # reference counting in the ports that follow, as the profile)
+    th_new, deep_perc, flux_out = drainage(th, th_fc_adj, prof.th_fc, prof.th_s, prof.tau,
+                                           prof.dz, prof.dzsum, prof.Ksat)
+    _copy_into(th, th_new)
     # 5. surface runoff (may cap dzsum in place, as the fork does)
     runoff, infl, day_submerged = rainfall_partition(
         precipitation, th, s.day_submerged, sr_inhb, bunds, z_bund, cn, cn_bot, cn_top, adj_cn,
@@ -161,9 +171,10 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     s.taw = taw
     s.irr_cum = irr_cum
     # 7. infiltration
-    th, surface_storage, deep_perc, runoff, infl, flux_out = infiltration(
+    th_new, surface_storage, deep_perc, runoff, infl, flux_out = infiltration(
         prof.Ksat, prof.tau, prof.th_s, prof.th_fc, prof.dz, s.surface_storage, th_fc_adj, th,
         infl, irr_today, app_eff, bunds, z_bund, flux_out, deep_perc, runoff, growing_season)
+    _copy_into(th, th_new)
     s.surface_storage = surface_storage
     cap_rise = 0.0  # 8. capillary rise: no water table
     # 9. germination
@@ -310,8 +321,6 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
         irr_total = 0.0
         s.depletion = rz[2]
         s.taw = rz[4]
-
-    s.th[:] = th
 
     # outputs of the day
     ws_row[0] = t
