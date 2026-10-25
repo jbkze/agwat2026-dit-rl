@@ -59,7 +59,8 @@ def site_record(prof, **arrays) -> np.ndarray:
     For an array that comes from Python, the compiled code calls numba's reference counting each
     time the array is passed on or taken out of a tuple; views of a record's fields need none.
     With the profile as views of this record, the code of `_day` holds 18 calls of NRT_incref
-    and 26 of NRT_decref instead of 92 and 100, and a day takes about 30 % fewer cycles."""
+    and 26 of NRT_decref instead of 92 and 100, and a day of SeasonBatch.run_schedules takes
+    about 10 % less time."""
     arrays = {**{name: getattr(prof, name) for name in SoilProfileNT._fields}, **arrays}
     record = np.zeros(1, [(name, value.dtype, value.shape) for name, value in arrays.items()])
     for name, value in arrays.items():
