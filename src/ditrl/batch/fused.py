@@ -175,6 +175,63 @@ def _backward(delta, x, flat, grad, sizes, offsets, buf, slot0, width, back, gw,
 
 
 @njit(cache=True)
+def _exp_into(t):
+    """t[q] = exp(t[q]) in a loop of its own, which LLVM vectorizes."""
+    for q in range(t.size):
+        t[q] = exp(t[q])
+
+
+@njit(cache=True)
+def _discrete_head(a, idx, out, delta, actions_d, old_logp, masks, has_masks, advs, clip_range,
+                   t, row):
+    """The categorical policy's part of the PPO gradient for agent a's minibatch: masked logits
+    (written into out), log-softmax, ratio, clip and d(loss)/d(logits) into delta. Every value is
+    computed with the operations and the order of a loop over samples; only the exps of all
+    samples are taken together (t: bs * n_act floats, row: 3 * bs), so that they vectorize."""
+    bs, n_act = out.shape
+    mxs = row[:bs]
+    lses = row[bs:2 * bs]
+    ratios = row[2 * bs:3 * bs]
+    for i in range(bs):
+        k = idx[i]
+        mx = np.float32(-3.0e38)
+        for j in range(n_act):
+            if has_masks and not masks[a, k, j]:
+                out[i, j] = np.float32(-1e8)
+            mx = max(mx, out[i, j])
+        mxs[i] = mx
+    for i in range(bs):
+        for j in range(n_act):
+            t[i * n_act + j] = out[i, j] - mxs[i]
+    _exp_into(t)
+    for i in range(bs):
+        s = np.float32(0.0)
+        for j in range(n_act):
+            s += t[i * n_act + j]
+        lses[i] = mxs[i] + log(s)
+    for i in range(bs):
+        k = idx[i]
+        ratios[i] = (out[i, actions_d[a, k]] - lses[i]) - old_logp[a, k]
+    _exp_into(ratios)
+    for i in range(bs):
+        for j in range(n_act):
+            t[i * n_act + j] = out[i, j] - lses[i]
+    _exp_into(t)
+    lo = np.float32(1.0 - clip_range)
+    hi = np.float32(1.0 + clip_range)
+    for i in range(bs):
+        k = idx[i]
+        ratio = ratios[i]
+        s1 = advs[i] * ratio
+        s2 = advs[i] * min(max(ratio, lo), hi)
+        # d(-mean(min(s1, s2)))/d logp: the unclipped branch passes the gradient
+        g = -advs[i] * ratio / bs if s1 <= s2 else np.float32(0.0)
+        for j in range(n_act):
+            onehot = np.float32(1.0) if j == actions_d[a, k] else np.float32(0.0)
+            delta[i, j] = g * (onehot - t[i * n_act + j])
+
+
+@njit(cache=True)
 def _minibatch_grads(a, epoch, start, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets,
                      obs, actions_d, actions_c, old_logp, adv_all, ret_all, masks, has_masks,
                      continuous, orders, batch_size, clip_range, vf_coef, g_pi, g_vf, g_ls, x_ws,
@@ -215,43 +272,29 @@ def _minibatch_grads(a, epoch, start, pi, vf, log_std, pi_sizes, pi_offsets, vf_
     # policy: log-probability of the stored action, its gradient wrt the head
     out = _forward(x, pi[a], pi_sizes, pi_offsets, acts, 0, width)
     delta = view2d(delta_ws, 0, bs, n_act)
-    for j in range(n_act):
-        std[j] = exp(log_std[a, j])
-    for i in range(bs):
-        k = idx[i]
-        if continuous:
+    if continuous:
+        for j in range(n_act):
+            std[j] = exp(log_std[a, j])
+        for i in range(bs):
+            k = idx[i]
             lp = np.float32(0.0)
             for j in range(n_act):
                 z = (actions_c[a, k, j] - out[i, j]) / std[j]
                 lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
-        else:
-            mx = np.float32(-3.0e38)
-            for j in range(n_act):
-                if has_masks and not masks[a, k, j]:
-                    out[i, j] = np.float32(-1e8)
-                mx = max(mx, out[i, j])
-            s = np.float32(0.0)
-            for j in range(n_act):
-                s += exp(out[i, j] - mx)
-            lse = mx + log(s)
-            lp = out[i, actions_d[a, k]] - lse
-        ratio = exp(lp - old_logp[a, k])
-        s1 = advs[i] * ratio
-        lo = np.float32(1.0 - clip_range)
-        hi = np.float32(1.0 + clip_range)
-        s2 = advs[i] * min(max(ratio, lo), hi)
-        # d(-mean(min(s1, s2)))/d logp: the unclipped branch passes the gradient
-        g = -advs[i] * ratio / bs if s1 <= s2 else np.float32(0.0)
-        if continuous:
+            ratio = exp(lp - old_logp[a, k])
+            s1 = advs[i] * ratio
+            lo = np.float32(1.0 - clip_range)
+            hi = np.float32(1.0 + clip_range)
+            s2 = advs[i] * min(max(ratio, lo), hi)
+            # d(-mean(min(s1, s2)))/d logp: the unclipped branch passes the gradient
+            g = -advs[i] * ratio / bs if s1 <= s2 else np.float32(0.0)
             for j in range(n_act):
                 diff = actions_c[a, k, j] - out[i, j]
                 delta[i, j] = g * diff / (std[j] * std[j])
                 g_ls[j] += g * (diff * diff / (std[j] * std[j]) - np.float32(1.0))
-        else:
-            for j in range(n_act):
-                p = exp(out[i, j] - lse)
-                onehot = np.float32(1.0) if j == actions_d[a, k] else np.float32(0.0)
-                delta[i, j] = g * (onehot - p)
+    else:   # back (2 * rows * width floats) is free until _backward
+        _discrete_head(a, idx, out, delta, actions_d, old_logp, masks, has_masks, advs,
+                       clip_range, back[:bs * n_act], back[back.size - 3 * bs:])
     _backward(delta, x, pi[a], g_pi, pi_sizes, pi_offsets, acts, 0, width, back, gw,
               wt)
     # value: vf_coef * mean((returns - values)^2)
