@@ -247,6 +247,197 @@ def gemv_n(a, trans, w, y):
     return True
 
 
+def _agent_chains_codegen(mode):
+    """Code of `_agent_chains` ("chain"), `_agent_block_chains` ("blocks") and
+    `_agent_parity_chains` ("parity"): the sums of `_chains_codegen` for one row per agent, each
+    row with the weights of its own agent."""
+
+    def codegen(context, builder, signature, args):
+        i64, i32, i1 = ir.IntType(64), ir.IntType(32), ir.IntType(1)
+        f32 = ir.FloatType()
+        vec = ir.VectorType(f32, LANES)
+        vmask = ir.VectorType(i1, LANES)
+        vptr = vec.as_pointer()
+        i8p = ir.IntType(8).as_pointer()
+        mod = builder.module
+        fma_v = cgutils.get_or_insert_function(mod, ir.FunctionType(vec, [vec] * 3),
+                                               "llvm.fma.v16f32")
+        load_m = cgutils.get_or_insert_function(
+            mod, ir.FunctionType(vec, [vptr, i32, vmask, vec]), "llvm.masked.load.v16f32.p0v16f32")
+        store_m = cgutils.get_or_insert_function(
+            mod, ir.FunctionType(ir.VoidType(), [vec, vptr, i32, vmask]),
+            "llvm.masked.store.v16f32.p0v16f32")
+        xx = context.make_array(signature.args[0])(context, builder, args[0])
+        ff = context.make_array(signature.args[1])(context, builder, args[1])
+        gg = context.make_array(signature.args[2])(context, builder, args[2])
+        oo = context.make_array(signature.args[7])(context, builder, args[7])
+        w0, m, j0, j1 = (context.cast(builder, v, t, types.int64)
+                         for v, t in zip(args[3:7], signature.args[3:7]))
+        n, k = cgutils.unpack_tuple(builder, xx.shape)
+        x_row = cgutils.unpack_tuple(builder, xx.strides)[0]
+        f_row = cgutils.unpack_tuple(builder, ff.strides)[0]
+        o_row = cgutils.unpack_tuple(builder, oo.strides)[0]
+        x_data = builder.bitcast(xx.data, i8p)
+        f_data = builder.bitcast(ff.data, i8p)
+        o_data = builder.bitcast(oo.data, i8p)
+        zero = ir.Constant(vec, [0.0] * LANES)
+        lanes = ir.Constant(ir.VectorType(i64, LANES), list(range(LANES)))
+        align = ir.Constant(i32, 4)
+        accs = [cgutils.alloca_once(builder, vec) for _ in range(8)]
+        sums = [cgutils.alloca_once(builder, vec) for _ in range(8)]
+        odds = [cgutils.alloca_once(builder, vec) for _ in range(8)]
+
+        def const(v):
+            return ir.Constant(i64, v)
+
+        four = const(4)
+        n_cols = builder.udiv(builder.add(builder.sub(j1, j0), const(LANES - 1)), const(LANES))
+
+        def splat(x, ty):
+            v = builder.insert_element(ir.Constant(ir.VectorType(ty, LANES), ir.Undefined), x,
+                                       ir.Constant(i32, 0))
+            return builder.shuffle_vector(v, v, ir.Constant(ir.VectorType(i32, LANES), [0] * LANES))
+
+        def rows(i0, r):
+            """Rows i0 .. i0 + r - 1 of out, each with the weights of its agent."""
+            bases = []   # the agent's W[0, 0]
+            for q in range(r):
+                a = builder.load(builder.gep(gg.data, [builder.add(i0, const(q))]))
+                bases.append(builder.gep(f_data, [builder.add(builder.mul(a, f_row),
+                                                              builder.mul(w0, four))]))
+
+            def chain(col, mask, p0, count, into=accs, step=1):
+                for acc in into[:r]:
+                    builder.store(zero, acc)
+                with cgutils.for_range(builder, count) as loop:
+                    p = builder.add(p0, builder.mul(loop.index, const(step)))
+                    at = builder.add(builder.mul(builder.mul(p, m), four), col)
+                    for q in range(r):
+                        w = builder.call(load_m, [builder.bitcast(builder.gep(bases[q], [at]), vptr),
+                                                  align, mask, zero])
+                        xp = builder.gep(x_data, [builder.add(builder.mul(builder.add(i0, const(q)),
+                                                                          x_row),
+                                                              builder.mul(p, four))])
+                        x = builder.load(builder.bitcast(xp, f32.as_pointer()))
+                        builder.store(builder.call(fma_v, [splat(x, f32), w,
+                                                           builder.load(into[q])]), into[q])
+
+            def add_block(col, mask, p0, size):
+                if mode == "parity" and size >= 4:   # even and odd terms summed apart
+                    chain(col, mask, p0, const(size // 2), accs, 2)
+                    chain(col, mask, builder.add(p0, const(1)), const(size // 2), odds, 2)
+                    for q in range(r):
+                        builder.store(builder.fadd(builder.load(accs[q]), builder.load(odds[q])),
+                                      accs[q])
+                else:
+                    chain(col, mask, p0, const(size))
+                for q in range(r):
+                    builder.store(builder.fadd(builder.load(sums[q]), builder.load(accs[q])),
+                                  sums[q])
+
+            with cgutils.for_range(builder, n_cols) as jb:
+                j = builder.add(j0, builder.mul(jb.index, const(LANES)))
+                mask = builder.icmp_unsigned("<", lanes, splat(builder.sub(j1, j), i64))
+                col = builder.mul(j, four)
+                if mode != "chain":   # blocks of 8 terms while 8 are left, then 4, 2 and 1
+                    for total in sums[:r]:
+                        builder.store(zero, total)
+                    n8 = builder.lshr(k, const(3))
+                    with cgutils.for_range(builder, n8) as blk:
+                        add_block(col, mask, builder.mul(blk.index, const(8)), 8)
+                    p = builder.mul(n8, const(8))
+                    for size in (4, 2, 1):
+                        has = builder.icmp_unsigned("!=", builder.and_(k, const(size)), const(0))
+                        with builder.if_then(has):
+                            add_block(col, mask, p, size)
+                        p = builder.select(has, builder.add(p, const(size)), p)
+                    result = sums
+                else:
+                    chain(col, mask, const(0), k)
+                    result = accs
+                for q in range(r):
+                    op = builder.gep(o_data, [builder.add(builder.mul(builder.add(i0, const(q)),
+                                                                      o_row), col)])
+                    builder.call(store_m, [builder.load(result[q]), builder.bitcast(op, vptr),
+                                           align, mask])
+
+        n8 = builder.udiv(n, const(8))
+        with cgutils.for_range(builder, n8) as ib:
+            rows(builder.mul(ib.index, const(8)), 8)
+        done = builder.mul(n8, const(8))
+        for r in (4, 2, 1):
+            left = builder.sub(n, done)
+            with builder.if_then(builder.icmp_unsigned(">=", left, const(r))):
+                rows(done, r)
+            done = builder.select(builder.icmp_unsigned(">=", left, const(r)),
+                                  builder.add(done, const(r)), done)
+        return context.get_dummy_value()
+    return codegen
+
+
+def _agent_chains_signature(x, flat, agents, w0, m, j0, j1, out):
+    f32 = types.float32
+    if not (all(isinstance(t, types.Array) and t.ndim == 2 and t.dtype == f32 and t.layout == "C"
+                for t in (x, flat, out))
+            and isinstance(agents, types.Array) and agents.ndim == 1
+            and agents.dtype == types.int64 and agents.layout == "C"
+            and all(isinstance(t, types.Integer) for t in (w0, m, j0, j1))):
+        return None
+    return types.void(x, flat, agents, w0, m, j0, j1, out)
+
+
+@intrinsic
+def _agent_chains(typingctx, x, flat, agents, w0, m, j0, j1, out):
+    """out[g, j] = x[g, :] @ W_g[:, j] for j0 <= j < j1 as one fused chain over the terms per
+    element, W_g the k x m matrix at flat[agents[g], w0:] (k = x.shape[1]). Up to 8 agents at a
+    time: their chains are independent and run side by side."""
+    sig = _agent_chains_signature(x, flat, agents, w0, m, j0, j1, out)
+    return None if sig is None else (sig, _agent_chains_codegen("chain"))
+
+
+@intrinsic
+def _agent_block_chains(typingctx, x, flat, agents, w0, m, j0, j1, out):
+    """As `_agent_chains` with the blocks of `_block_chains`."""
+    sig = _agent_chains_signature(x, flat, agents, w0, m, j0, j1, out)
+    return None if sig is None else (sig, _agent_chains_codegen("blocks"))
+
+
+@intrinsic
+def _agent_parity_chains(typingctx, x, flat, agents, w0, m, j0, j1, out):
+    """As `_agent_chains` with the blocks of `_parity_chains`."""
+    sig = _agent_chains_signature(x, flat, agents, w0, m, j0, j1, out)
+    return None if sig is None else (sig, _agent_chains_codegen("parity"))
+
+
+@njit(cache=True)
+def gemv_agents(x, flat, agents, w0, m, out, xs, ys):
+    """out[g, :m] = np.dot(x[g:g + 1], W_g) for every row g of x[G, k], with the bits of numba's
+    BLAS call, W_g the k x m matrix at flat[agents[g], w0:]. The agents run side by side where
+    gemv_n's order is reproduced, else one at a time through `dot` (xs and ys, of at least k and m
+    floats, are space for that)."""
+    G, k = x.shape
+    if m > 1 and k <= 48 and k != 4 and m <= 16384:
+        _agent_chains(x, flat, agents, w0, m, 0, m, out)
+    elif m > 1 and k > 48 and m >= 4 and m <= 4096:
+        rows = m - (m & 3)
+        head = (rows & 4) + (rows & 8)
+        if head:
+            _agent_parity_chains(x, flat, agents, w0, m, 0, head, out)
+        if rows > head:
+            _agent_block_chains(x, flat, agents, w0, m, head, rows, out)
+        if rows < m:
+            _agent_chains(x, flat, agents, w0, m, rows, m, out)
+    else:
+        xg = view2d(xs, 0, 1, k)
+        yg = view2d(ys, 0, 1, m)
+        for g in range(G):
+            for p in range(k):
+                xg[0, p] = x[g, p]
+            dot(xg, view2d(flat[agents[g]], w0, k, m), yg)
+            for j in range(m):
+                out[g, j] = yg[0, j]
+
+
 @intrinsic
 def _lane_dots(typingctx, h, w, y):
     """y[i, 0] = h[i, :] @ w[:, 0] for the first n - n % 4 rows as sgemv_kernel_4x4 (sgemv "t")

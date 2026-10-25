@@ -11,7 +11,7 @@ import numpy as np
 from numba import njit
 
 from ditrl.batch.env import BUDGET_TOLERANCE_MM, env_step
-from ditrl.batch.fused import act_agent, policy_row, sample_row
+from ditrl.batch.fused import act_agent, policy_rows, sample_row
 from ditrl.compiled.pyfloat import numpy_sum
 
 DONE, EVALUATE, MASKED = 0, 1, 2
@@ -51,7 +51,18 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
     ended_dead = np.zeros(n, np.bool_)
     ended_yield = np.zeros(n)
     ended_irrigation = np.zeros(n)
-    out_row = np.empty(n_act, np.float32)
+    # the agents whose policy outputs are computed in this step, side by side (policy_rows)
+    width = max(pi_sizes.max(), vf_sizes.max())
+    todo = np.empty(n_agents, np.int64)
+    slot_of = np.empty(n_agents, np.int64)
+    rows_out = np.empty((n_agents, n_act), np.float32)
+    rows_lse = np.empty(n_agents, np.float32)
+    rows_value = np.empty(n_agents, np.float32)
+    x_ws = np.empty(n_agents * n_obs, np.float32)
+    h0 = np.empty(n_agents * width, np.float32)
+    h1 = np.empty(n_agents * width, np.float32)
+    xs = np.empty(width, np.float32)
+    ys = np.empty(width, np.float32)
     bits = np.empty(1)
     bits_int = bits.view(np.int64)
     for t in range(t_start, n_steps):
@@ -75,33 +86,46 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
                 act_tree.clear()
                 act_count[0] = 0
                 act_count[1] = tree_count[3]
+            n_todo = 0
             for a in range(n_agents):
                 if finished[a]:   # an agent that stopped: its actions are never used
                     continue
                 bits[0] = budget[a]
                 key = (np.int64(a), node[a], bits_int[0])
-                keep = node[a] >= 0
                 slot = -1
-                if keep and key in act_tree:
+                if node[a] >= 0 and key in act_tree:
                     slot = act_tree[key]
                 act_count[3] += 1
                 if slot >= 0:
                     act_count[2] += 1
-                    lse, value = act_lse[slot], act_value[slot]
-                    row = act_out[slot]
                 else:
-                    lse, value = policy_row(a, pi, vf, pi_sizes, pi_offsets, vf_sizes,
-                                            vf_offsets, obs3, masks, not continuous, continuous,
-                                            out_row)
-                    row = out_row
-                    if keep and act_count[0] < act_out.shape[0]:
-                        new = act_count[0]
-                        for j in range(n_act):
-                            act_out[new, j] = out_row[j]
-                        act_lse[new] = lse
-                        act_value[new] = value
-                        act_tree[key] = new
-                        act_count[0] = new + 1
+                    todo[n_todo] = a
+                    n_todo += 1
+                slot_of[a] = slot
+            if n_todo > 0:
+                policy_rows(todo[:n_todo], pi, vf, pi_sizes, pi_offsets, vf_sizes, vf_offsets,
+                            obs3, masks, not continuous, continuous, rows_out, rows_lse,
+                            rows_value, x_ws, h0, h1, xs, ys)
+            for i in range(n_todo):   # kept in agent order, as one agent at a time did
+                a = todo[i]
+                if node[a] >= 0 and act_count[0] < act_out.shape[0]:
+                    bits[0] = budget[a]
+                    new = act_count[0]
+                    for j in range(n_act):
+                        act_out[new, j] = rows_out[i, j]
+                    act_lse[new] = rows_lse[i]
+                    act_value[new] = rows_value[i]
+                    act_tree[(np.int64(a), node[a], bits_int[0])] = new
+                    act_count[0] = new + 1
+                slot_of[a] = -1 - i   # computed now: row i of rows_out
+            for a in range(n_agents):
+                if finished[a]:
+                    continue
+                slot = slot_of[a]
+                if slot >= 0:
+                    row, lse, value = act_out[slot], act_lse[slot], act_value[slot]
+                else:
+                    row, lse, value = rows_out[-1 - slot], rows_lse[-1 - slot], rows_value[-1 - slot]
                 sample_row(a, row, lse, value, log_std, masks, not continuous, continuous,
                            uniforms, normals, actions_d, actions_c, logp, values)
         else:

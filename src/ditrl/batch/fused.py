@@ -18,7 +18,7 @@ import numpy as np
 from numba import njit, prange
 
 from ditrl.batch import fastmath
-from ditrl.batch.blas import dot, dot_nt, dot_tn, view2d
+from ditrl.batch.blas import dot, dot_nt, dot_tn, gemv_agents, view2d
 from ditrl.batch.ppo import ADAM_EPS
 
 LOG_2PI = math.log(2 * math.pi)
@@ -662,6 +662,66 @@ def policy_row(a, pi, vf, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks
     for j in range(n_act):
         out_row[j] = out[0, j]
     return lse, v[0, 0]
+
+
+@njit(cache=True)
+def _forward_agents(x, flat, agents, sizes, offsets, h0, h1, xs, ys):
+    """The MLP of agent agents[g] on row g of x[G, in], for all G agents side by side (blas.
+    gemv_agents), with the bits of _forward on that row alone. The layers alternate between the
+    flat workspaces h0 and h1 (G * width floats each); returns the view of the last layer."""
+    G = x.shape[0]
+    n_layers = offsets.shape[0]
+    h = x
+    for layer in range(n_layers):
+        w0, b0 = offsets[layer]
+        n_out = sizes[layer + 1]
+        buf = h0 if layer % 2 == 0 else h1
+        z = view2d(buf, 0, G, n_out)
+        gemv_agents(h, flat, agents, w0, n_out, z, xs, ys)
+        for g in range(G):
+            a = agents[g]
+            for j in range(n_out):
+                z[g, j] += flat[a, b0 + j]
+        if layer < n_layers - 1:   # the rows of all agents at once
+            flat_z = buf[:G * n_out]
+            tanh_into(flat_z, flat_z)
+        h = z
+    return h
+
+
+@njit(cache=True)
+def policy_rows(agents, pi, vf, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks,
+                has_masks, continuous, out_rows, lses, values, x_ws, h0, h1, xs, ys):
+    """policy_row for every agent of `agents` at once: row g of out_rows, lses[g] and values[g]
+    get what policy_row(agents[g], ...) returns, bit for bit. x_ws holds G * n_obs floats, h0 and
+    h1 G * width, xs and ys width."""
+    G = agents.shape[0]
+    n_obs = obs.shape[2]
+    x = view2d(x_ws, 0, G, n_obs)
+    for g in range(G):
+        for p in range(n_obs):
+            x[g, p] = obs[agents[g], 0, p]
+    out = _forward_agents(x, pi, agents, pi_sizes, pi_offsets, h0, h1, xs, ys)
+    n_act = out.shape[1]
+    for g in range(G):
+        a = agents[g]
+        lse = np.float32(0.0)
+        if not continuous:
+            mx = np.float32(-3.0e38)
+            for j in range(n_act):
+                if has_masks and not masks[a, 0, j]:
+                    out[g, j] = np.float32(-1e8)
+                mx = max(mx, out[g, j])
+            s = np.float32(0.0)
+            for j in range(n_act):
+                s += exp(out[g, j] - mx)
+            lse = mx + log(s)
+        lses[g] = lse
+        for j in range(n_act):
+            out_rows[g, j] = out[g, j]
+    v = _forward_agents(x, vf, agents, vf_sizes, vf_offsets, h0, h1, xs, ys)
+    for g in range(G):
+        values[g] = v[g, 0]
 
 
 @njit(cache=True)
