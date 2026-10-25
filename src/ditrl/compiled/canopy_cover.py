@@ -12,7 +12,7 @@ operation keeps the order of the fork, and powers go through the C library's pow
 import numpy as np
 from aquacrop.entities.soilProfile import SoilProfileNT, SoilProfileNT_spec
 from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
-from ditrl.compiled.water_stress import water_stress
+from ditrl.compiled.water_stress import stress_constants, water_stress
 from numba import b1, f8, i8, njit, types
 
 from ditrl.compiled.pyfloat import c_pow  # CPython's ** (see pyfloat)
@@ -87,6 +87,7 @@ SIGNATURE = (
     i8, f8, f8, f8, f8,                     # crop: CalendarType, Emergence, Maturity, CanopyDevEnd, Senescence
     f8, f8, f8, f8,                         # crop: CC0, CCx, CGC, CDC
     f8[:], f8[:], f8, f8, f8[:], f8, f8,    # crop: p_up, p_lo, ETadj, beta, fshape_w, Zmin, Aer
+    f8[:], f8[:], f8[:],                    # crop: their stress_constants
     PROFILE_NT, f8,                         # soil: profile, zTop
     f8, f8, b1, f8, b1, f8, f8,             # state: CC_NS, CC, ProtectedSeed, CCxAct, CropDead, tEarlySen, CCxW
     f8, f8[:], f8, f8, f8, f8,              # state: Zroot, th, DAP, DelayedCDs, GDDcum, DelayedGDDs
@@ -103,6 +104,7 @@ def canopy_cover(
     calendar_type, emergence, maturity, canopy_dev_end, senescence,
     crop_cc0, crop_ccx, crop_cgc, crop_cdc,
     p_up, p_lo, et_adj, crop_beta, fshape_w, crop_zmin, crop_aer,
+    log_p_up, log_p_lo, exp_fshape_w,
     prof, soil_ztop,
     init_cc_ns, init_cc, init_protected_seed, init_ccx_act, init_crop_dead, init_t_early_sen,
     init_ccx_w,
@@ -144,8 +146,8 @@ def canopy_cover(
 
         # water stress coefficients
         beta = True
-        ksw = water_stress(p_up, p_lo, et_adj, crop_beta, fshape_w, t_early_sen,
-                           root_zone_depletion, taw, et0, beta)
+        ksw = water_stress(p_up, p_lo, et_adj, crop_beta, fshape_w, log_p_up, log_p_lo,
+                           exp_fshape_w, t_early_sen, root_zone_depletion, taw, et0, beta)
         ksw_exp = ksw[0]
         ksw_sto = ksw[1]
         ksw_sen = ksw[2]
@@ -258,8 +260,9 @@ def canopy_cover(
                         ccx_early_sen = init_cc
                     t_early_sen = init_t_early_sen + dt_cc
                     beta = False
-                    ksw2 = water_stress(p_up, p_lo, et_adj, crop_beta, fshape_w, t_early_sen,
-                                        root_zone_depletion, taw, et0, beta)
+                    ksw2 = water_stress(p_up, p_lo, et_adj, crop_beta, fshape_w, log_p_up,
+                                        log_p_lo, exp_fshape_w, t_early_sen, root_zone_depletion,
+                                        taw, et0, beta)
                     stress_sen = ksw2[2]
                     if stress_sen > 0.99999:
                         cdc_adj = 0.0001
@@ -352,6 +355,7 @@ def call_from_fork(Crop, prof, Soil_zTop, InitCond, gdd, et0, growing_season):
         Crop.CalendarType, Crop.Emergence, Crop.Maturity, Crop.CanopyDevEnd, Crop.Senescence,
         Crop.CC0, Crop.CCx, Crop.CGC, Crop.CDC,
         Crop.p_up, Crop.p_lo, Crop.ETadj, Crop.beta, Crop.fshape_w, Crop.Zmin, Crop.Aer,
+        *stress_constants(Crop.p_up, Crop.p_lo, Crop.fshape_w),
         prof, Soil_zTop,
         c.canopy_cover_ns, c.canopy_cover, bool(c.protected_seed), c.ccx_act, c.crop_dead,
         c.t_early_sen, c.ccx_w,

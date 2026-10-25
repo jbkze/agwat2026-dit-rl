@@ -32,6 +32,7 @@ from ditrl.compiled.rainfall_partition import (compartment_weights, curve_number
 from ditrl.compiled.root_development import root_development
 from ditrl.compiled.soil_evaporation import soil_evaporation
 from ditrl.compiled.transpiration import transpiration
+from ditrl.compiled.water_stress import stress_constants
 from ditrl.sites import SeasonStarts
 
 DEPTH_SET_BY_CALLER = 5  # the only irrigation method supported here
@@ -44,6 +45,8 @@ BOOL_FIELDS = ("crop_dead", "crop_mature", "germination", "growing_season", "har
 INT_FIELDS = ("dap", "delayed_cds", "day_submerged", "age_days", "age_days_ns", "aer_days",
               "growth_stage", "time_step_counter")
 EXTRA_FIELDS = ("dzsum",)  # cumulative depths of the profile, capped on the first rainy day
+# fields of the crop that the fork does not have: water_stress.stress_constants of the thresholds
+CROP_EXTRA_FIELDS = ("log_p_up", "log_p_lo", "exp_fshape_w")
 
 OUTPUT_TABLES = ("water_storage", "water_flux", "crop_growth", "water_stress")
 OUTPUT_COLUMNS = (15, 16, 17, 8)  # columns of the fork's daily tables, for 12 compartments
@@ -159,7 +162,8 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     # 11. canopy cover
     cc = canopy_cover(
         c.CalendarType, c.Emergence, c.Maturity, c.CanopyDevEnd, c.Senescence, c.CC0, c.CCx,
-        c.CGC, c.CDC, c.p_up, c.p_lo, c.ETadj, c.beta, c.fshape_w, c.Zmin, c.Aer, prof, z_top,
+        c.CGC, c.CDC, c.p_up, c.p_lo, c.ETadj, c.beta, c.fshape_w, c.Zmin, c.Aer, c.log_p_up,
+        c.log_p_lo, c.exp_fshape_w, prof, z_top,
         s.canopy_cover_ns, s.canopy_cover, s.protected_seed, s.ccx_act, s.crop_dead,
         s.t_early_sen, s.ccx_w, s.z_root, th, s.dap, s.delayed_cds, s.gdd_cum, s.delayed_gdds,
         s.cc0_adj, s.ccx_act_ns, s.ccx_w_ns, s.ccx_early_sen, s.premat_senes,
@@ -206,7 +210,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     tr = transpiration(
         prof, n_comp, z_top, c.MaxCanopyCD, c.Kcb, c.fage, c.a_Tr, c.TrColdStress, c.GDD_up,
         c.GDD_lo, c.LagAer, c.Zmin, c.Aer, c.p_up, c.p_lo, c.ETadj, c.beta, c.fshape_w, c.SxTop,
-        c.SxBot, irr_method, net_irr_smt, s.dap, s.delayed_cds, s.age_days_ns, s.ccx_w_ns,
+        c.SxBot, c.log_p_up, c.log_p_lo, c.exp_fshape_w, irr_method, net_irr_smt, s.dap, s.delayed_cds, s.age_days_ns, s.ccx_w_ns,
         s.canopy_cover_adj_ns, s.canopy_cover_ns, s.age_days, s.ccx_w, s.canopy_cover_adj,
         s.canopy_cover, s.surface_storage, s.day_submerged, aer_days_comp, s.z_root, th,
         s.t_early_sen, s.aer_days, s.r_cor, s.depletion, s.taw, s.irr_net_cum, s.cc_prev,
@@ -245,7 +249,8 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     s.biomass_ns = biomass_ns
     # 17. harvest index
     hi = harvest_index(
-        prof, z_top, c.Zmin, c.Aer, c.p_up, c.p_lo, c.ETadj, c.beta, c.fshape_w, c.PolHeatStress,
+        prof, z_top, c.Zmin, c.Aer, c.p_up, c.p_lo, c.ETadj, c.beta, c.fshape_w, c.log_p_up,
+        c.log_p_lo, c.exp_fshape_w, c.PolHeatStress,
         c.Tmax_lo, c.Tmax_up, c.fshape_b, c.PolColdStress, c.Tmin_up, c.Tmin_lo, c.HIstartCD,
         c.CropType, c.dHI_pre, c.FloweringCD, c.CCmin, c.exc, c.HI0, c.dHI0, c.CanopyDevEndCD,
         c.a_HI, c.b_HI, c.YldFormCD, c.HIendCD, s.z_root, th, s.t_early_sen, s.hi_ref, s.dap,
@@ -448,6 +453,7 @@ def _crop_dtype(crop: CropStructNT) -> list:
             fields.append((key, np.int64, arr.shape))
         elif arr.dtype.kind == "f":
             fields.append((key, np.float64, arr.shape))
+    fields += [(key, np.float64, np.shape(crop.p_up)) for key in CROP_EXTRA_FIELDS]
     return [(name, dtype) if shape == () else (name, dtype, shape) for name, dtype, shape in fields]
 
 
@@ -519,7 +525,11 @@ def _season_arrays(model, state_dtype, crop_dtype) -> dict[str, np.ndarray]:
     crop_nt = _crop_tuple(model)
     crop = np.zeros(1, crop_dtype)
     for key in crop.dtype.names:
-        _exact_copy(crop[0], key, getattr(crop_nt, key))
+        if key not in CROP_EXTRA_FIELDS:
+            _exact_copy(crop[0], key, getattr(crop_nt, key))
+    constants = stress_constants(crop[0]["p_up"], crop[0]["p_lo"], crop[0]["fshape_w"])
+    for key, value in zip(CROP_EXTRA_FIELDS, constants):
+        crop[0][key] = value
     arrays = {
         "state": state,
         "crop": crop,

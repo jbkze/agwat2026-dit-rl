@@ -14,7 +14,7 @@ from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_
 from numba import b1, f8, i8, njit, types
 
 from ditrl.compiled.pyfloat import c_pow, round_digits  # CPython's round and ** (see pyfloat)
-from ditrl.compiled.water_stress import water_stress_sto_lin
+from ditrl.compiled.water_stress import stress_constants, water_stress_sto_lin
 
 # The fork's soil profile as numba sees it: a named tuple of contiguous arrays.
 PROFILE_TUPLE = types.NamedTuple(
@@ -54,6 +54,7 @@ SIGNATURE = (
                                                  #   GDD_up, GDD_lo, LagAer
     f8, f8, f8[:], f8[:], f8, f8, f8[:], f8, f8,  # crop: Zmin, Aer, p_up, p_lo, ETadj, beta,
                                                  #   fshape_w, SxTop, SxBot
+    f8[:], f8[:], f8[:],                         # crop: stress_constants of p_up, p_lo, fshape_w
     i8, f8,                                      # irrigation: method, net irrigation target
     i8, i8, i8, f8, f8, f8, i8, f8, f8, f8,      # state: dap, delayed_cds, age_days_ns,
                                                  #   ccx_w_ns, canopy_cover_adj_ns,
@@ -73,6 +74,7 @@ def transpiration(
     prof, n_comp, z_top,
     max_canopy_cd, kcb, fage, a_tr, tr_cold_stress, gdd_up, gdd_lo, lag_aer,
     zmin, aer, p_up, p_lo, et_adj, beta_crop, fshape_w, sx_top, sx_bot,
+    log_p_up, log_p_lo, exp_fshape_w,
     irr_method, net_irr_smt,
     dap, delayed_cds, age_days_ns, ccx_w_ns, cc_adj_ns, cc_ns, age_days, ccx_w, cc_adj, cc,
     surface_storage, day_submerged, aer_days_comp, z_root, th, t_early_sen, aer_days, r_cor,
@@ -168,7 +170,8 @@ def transpiration(
         else:
             water_root_depletion = dr_zt
             taw = taw_zt
-        ksw_sto_lin = water_stress_sto_lin(p_up, p_lo, et_adj, water_root_depletion, taw, et0)
+        ksw_sto_lin = water_stress_sto_lin(p_up, p_lo, et_adj, log_p_up, log_p_lo,
+                                           water_root_depletion, taw, et0)
         ksa_aer, aer_days = aeration_stress(aer_days, lag_aer, th_rz_act, th_rz_s, th_rz_aer)
         ks = min(ksw_sto_lin, ksa_aer)
         if irr_method != 4:
@@ -190,7 +193,7 @@ def transpiration(
         tr_act = 0.0
         p_up_sto = 0.0
         if et_adj == 1:  # the same in every compartment
-            p_up_sto = p_up[1] + (0.04 * (5 - et0)) * (np.log10(10 - 9 * p_up[1]))
+            p_up_sto = p_up[1] + (0.04 * (5 - et0)) * log_p_up[1]
         sx_comp_bot = sx_top
         while (to_extract > 0) and (comp < comp_sto - 1):
             comp = comp + 1
@@ -225,9 +228,7 @@ def transpiration(
                 elif p_rel >= 1:
                     ks_comp = 0.0
                 else:
-                    ks_comp = 1 - (
-                        (np.exp(p_rel * fshape_w[1]) - 1) / (np.exp(fshape_w[1]) - 1)
-                    )
+                    ks_comp = 1 - ((np.exp(p_rel * fshape_w[1]) - 1) / exp_fshape_w[1])
                 if ks_comp > 1:
                     ks_comp = 1.0
                 elif ks_comp < 0:
@@ -346,6 +347,7 @@ def call_from_fork(Soil_Profile, Soil_nComp, Soil_zTop, Crop, IrrMngt_IrrMethod,
         Crop.GDD_lo, Crop.LagAer,
         Crop.Zmin, Crop.Aer, Crop.p_up, Crop.p_lo, Crop.ETadj, Crop.beta, Crop.fshape_w,
         Crop.SxTop, Crop.SxBot,
+        *stress_constants(Crop.p_up, Crop.p_lo, Crop.fshape_w),
         IrrMngt_IrrMethod, IrrMngt_NetIrrSMT,
         c.dap, c.delayed_cds, c.age_days_ns, c.ccx_w_ns, c.canopy_cover_adj_ns, c.canopy_cover_ns,
         c.age_days, c.ccx_w, c.canopy_cover_adj, c.canopy_cover,

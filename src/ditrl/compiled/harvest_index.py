@@ -19,7 +19,7 @@ from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_
 from numba import b1, f8, i8, njit
 
 from ditrl.compiled.transpiration import PROFILE_TUPLE
-from ditrl.compiled.water_stress import water_stress
+from ditrl.compiled.water_stress import stress_constants, water_stress
 
 
 @njit((i8, f8, f8, f8, i8, f8, f8, f8, f8), cache=True, error_model="numpy")
@@ -196,6 +196,7 @@ SIGNATURE = (
     PROFILE_TUPLE, f8,                              # soil: profile, topsoil depth
     f8, f8, f8[:], f8[:], f8, f8, f8[:],            # crop: Zmin, Aer, p_up, p_lo, ETadj, beta,
                                                     #   fshape_w
+    f8[:], f8[:], f8[:],                            # crop: their stress_constants
     i8, f8, f8, f8, i8, f8, f8,                     # crop: PolHeatStress, Tmax_lo, Tmax_up,
                                                     #   fshape_b, PolColdStress, Tmin_up, Tmin_lo
     f8, i8, f8, f8, f8, f8, f8, f8,                 # crop: HIstartCD, CropType, dHI_pre,
@@ -217,6 +218,7 @@ SIGNATURE = (
 def harvest_index(
     prof, z_top,
     zmin, aer, p_up, p_lo, et_adj, beta_crop, fshape_w,
+    log_p_up, log_p_lo, exp_fshape_w,
     pol_heat_stress, tmax_lo, tmax_up, fshape_b, pol_cold_stress, tmin_up, tmin_lo,
     hi_start_cd, crop_type, dhi_pre, flowering_cd, cc_min, exc, hi0, dhi0,
     canopy_dev_end_cd, a_hi, b_hi, yld_form_cd, hi_end_cd,
@@ -250,8 +252,8 @@ def harvest_index(
                         water_root_depletion = dr_zt
                         taw = taw_zt
                     ksw_exp, ksw_sto, _, ksw_pol, _ = water_stress(
-                        p_up, p_lo, et_adj, beta_crop, fshape_w, t_early_sen,
-                        water_root_depletion, taw, et0, True)
+                        p_up, p_lo, et_adj, beta_crop, fshape_w, log_p_up, log_p_lo,
+                        exp_fshape_w, t_early_sen, water_root_depletion, taw, et0, True)
                 if crop_type == 3:
                     # pollination failure, only for fruit/grain crops
                     if (hit > 0) and (hit <= flowering_cd):
@@ -301,6 +303,7 @@ def call_from_fork(prof, Soil_zTop, Crop, InitCond, et0, temp_max, temp_min, gro
      c.harvest_index, c.harvest_index_adj) = harvest_index(
         prof, Soil_zTop,
         Crop.Zmin, Crop.Aer, Crop.p_up, Crop.p_lo, Crop.ETadj, Crop.beta, Crop.fshape_w,
+        *stress_constants(Crop.p_up, Crop.p_lo, Crop.fshape_w),
         Crop.PolHeatStress, Crop.Tmax_lo, Crop.Tmax_up, Crop.fshape_b, Crop.PolColdStress,
         Crop.Tmin_up, Crop.Tmin_lo,
         Crop.HIstartCD, Crop.CropType, Crop.dHI_pre, Crop.FloweringCD, Crop.CCmin, Crop.exc,
