@@ -86,8 +86,9 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
          prof0, soil, field_season, field_fallow, irr, co2_current, co2_ref, evap_time_steps,
          ws_row, wf_row, cg_row, wst_row, final, rz_row):
     """One day of AquaCrop's daily step for the state `s` and crop `c`, in the order of the fork.
-    Writes the output rows of the day and, at harvest, the final values (`rz_row` keeps the
-    season's static root zone between days). Returns True when the season is finished."""
+    Writes the output rows of the day and, at harvest, the final values (the record `rz_row`
+    keeps the season's static root zone between days). Returns True when the season is
+    finished."""
     temp_min = weather[0]
     temp_max = weather[1]
     precipitation = weather[2]
@@ -148,7 +149,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
         z_cn, n_comp, dzsum, cn_weights, prof.th_wp, prof.th_fc)
     s.day_submerged = day_submerged
     # the root zone of the day: every later step reads it with the same root depth and profile
-    rzs = root_zone_static_cached(prof, s.z_root, z_top, c.Zmin, c.Aer, rz_row)
+    rzs = root_zone_static_cached(prof, s.z_root, z_top, c.Zmin, c.Aer, rz_row.row[:])
     # 6. irrigation
     depletion, taw, irr_cum, irr_today = irrigation(
         irr_method, smt, app_eff, max_irr, irr_interval, schedule, depth, max_irr_season,
@@ -661,9 +662,11 @@ class SeasonBatch:
         for key, value in arrays.items():
             setattr(self, key, value)
         # each season's static root zone, kept between days; its key makes a stale row harmless,
-        # so a restarted season needs no reset
+        # so a restarted season needs no reset. One record per season, as the profile: views of
+        # a record's fields need no reference counting (profile_record)
         n_comp = self.prof.dtype["dz"].shape[0]
-        self.rz_cache = np.full((len(self.state), cache_width(n_comp)), -1.0)
+        self.rz_cache = np.zeros(len(self.state), [("row", np.float64, (cache_width(n_comp),))])
+        self.rz_cache["row"] = -1.0
         if not record_outputs:  # one row per season and table, overwritten every day
             n = len(self.state)
             for name, columns in zip(OUTPUT_TABLES, OUTPUT_COLUMNS):
