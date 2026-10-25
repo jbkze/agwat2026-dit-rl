@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
-from ditrl.batch.env import BUDGET_TOLERANCE_MM, env_step
+from ditrl.batch.env import BUDGET_TOLERANCE_MM, MASK, env_step
 from ditrl.batch.fused import act_agent, policy_rows, sample_row
 from ditrl.compiled.pyfloat import numpy_sum
 
@@ -35,7 +35,7 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
     n = n_agents * envs
     n_obs = obs_now.shape[1]
     n_act = depths.shape[0] if not continuous else 1
-    budget, used, finished = env_args[0], env_args[1], env_args[24]
+    budget, used, constraint, finished = env_args[0], env_args[1], env_args[2], env_args[24]
     obs3 = np.empty((n_agents, envs, n_obs), np.float32)
     masks = np.zeros((n_agents, envs, max(n_act, 1)), np.bool_)
     uniforms = np.empty((n_agents, envs), np.float32)
@@ -69,9 +69,11 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
         for b in range(n):
             a, e = b // envs, b % envs
             obs3[a, e, :] = obs_now[b, :]
-            if not continuous:
+            if not continuous:   # as ditrl.drl: only the "mask" constraint masks the policy
+                masked = constraint[b] == MASK
                 for j in range(n_act):
-                    masks[a, e, j] = depths[j] <= budget[b] - used[b] + BUDGET_TOLERANCE_MM
+                    masks[a, e, j] = (not masked
+                                      or depths[j] <= budget[b] - used[b] + BUDGET_TOLERANCE_MM)
         # the random numbers of FusedAgents.act: uniforms[A, E], then normals[A, E, n_act]
         for a in range(n_agents):
             for e in range(envs):

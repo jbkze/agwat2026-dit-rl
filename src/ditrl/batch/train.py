@@ -140,8 +140,10 @@ def _evaluate(env: BatchEnv, agents, lengths, per, years, budgets) -> list[list[
     results = [dict() for _ in range(env.n)]
     while not env.finished.all():
         masks = None
-        if env.depths is not None:
-            masks = torch.as_tensor(env.action_masks()).view(n_agents, per, -1)
+        if env.depths is not None:   # only the "mask" constraint masks the policy
+            masked = env.constraint == CONSTRAINTS["mask"]
+            allowed = np.where(masked[:, None], env.action_masks(), True)
+            masks = torch.as_tensor(allowed).view(n_agents, per, -1)
         actions, _, _ = agents.act(to_tensor(obs).view(n_agents, per, -1), masks, deterministic=True)
         actions = actions.view(env.n, -1).numpy() if agents.continuous else actions.view(-1).numpy()
         obs, _, _, ended = env.step(actions)
