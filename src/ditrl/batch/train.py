@@ -198,8 +198,6 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
             "rewards": np.zeros((T, A, E), np.float32), "dones": np.zeros((T, A, E), np.float32),
             "masks": np.zeros((T, A, E, n_act), np.bool_)}
     depths = np.zeros(0) if continuous else env.depths
-    # policy outputs of the current rollout per agent, tree node and budget (rollout.collect)
-    act_tree = Dict.empty(key_type=types.UniTuple(types.int64, 3), value_type=types.int64)
     act_out = np.zeros((T * A if E == 1 else 1, n_act), np.float32)
     act_lse = np.zeros(act_out.shape[0], np.float32)
     act_value = np.zeros(act_out.shape[0], np.float32)
@@ -213,7 +211,10 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
     seen_events = 0
     while active.any() and steps < rule["max_steps"]:
         t = 0
-        act_tree.clear()   # the weights change with every update
+        # policy outputs of this rollout per agent, tree node and budget (rollout.collect), new
+        # with every update, since the weights change: a typed Dict has no clear() of its own in
+        # Python, and the generic one pops its up to T * A entries one call at a time
+        act_tree = Dict.empty(key_type=types.UniTuple(types.int64, 3), value_type=types.int64)
         act_count[0] = 0
         while t < T:
             tr = time.perf_counter()
