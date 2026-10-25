@@ -10,7 +10,7 @@ for bit.
 import numpy as np
 from numba import f8, njit
 
-from ditrl.compiled.fastpow import pow64  # CPython's ** (see fastpow)
+from ditrl.compiled.pyfloat import c_pow  # CPython's ** (see pyfloat)
 
 PROFILE = f8[:]  # one value per soil compartment
 
@@ -52,7 +52,7 @@ def check_groundwater_table(z_mid, th_fc, th_s, z_gw):
                     thfc_adj[compi] = th_s[compi]
                 else:
                     dv = th_s[compi] - th_fc[compi]
-                    dfc = (dv / (xmax * xmax)) * pow64(z_mid[compi] - (z_gw - xmax), 2.0)
+                    dfc = (dv / (xmax * xmax)) * c_pow(z_mid[compi] - (z_gw - xmax), 2.0)
                     thfc_adj[compi] = th_fc[compi] + dfc
             compi = compi - 1
 

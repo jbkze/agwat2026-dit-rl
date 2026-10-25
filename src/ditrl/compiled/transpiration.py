@@ -13,8 +13,7 @@ from aquacrop.entities.soilProfile import SoilProfileNT, SoilProfileNT_spec
 from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
 from numba import b1, f8, i8, njit, types
 
-from ditrl.compiled.fastpow import pow64  # CPython's ** (see fastpow)
-from ditrl.compiled.pyfloat import round_digits  # CPython's round (see pyfloat)
+from ditrl.compiled.pyfloat import c_pow, round_digits  # CPython's round and ** (see pyfloat)
 from ditrl.compiled.water_stress import water_stress_sto_lin
 
 # The fork's soil profile as numba sees it: a named tuple of contiguous arrays.
@@ -98,7 +97,7 @@ def transpiration(
         # dying green canopy
         if cc_ns < ccx_w_ns:
             if (ccx_w_ns > 0.001) and (cc_ns > 0.001):
-                tr_pot_ns = tr_pot_ns * pow64(cc_ns / ccx_w_ns, a_tr)
+                tr_pot_ns = tr_pot_ns * c_pow(cc_ns / ccx_w_ns, a_tr)
 
         # 2. Potential transpiration with prior water stress and delayed development
         dap_adj = dap - delayed_cds
@@ -113,7 +112,7 @@ def transpiration(
         tr_pot0 = kcb_adj * (cc_adj) * et0
         if cc < ccx_w:
             if (ccx_w > 0.001) and (cc > 0.001):
-                tr_pot0 = tr_pot0 * pow64(cc / ccx_w, a_tr)
+                tr_pot0 = tr_pot0 * c_pow(cc / ccx_w, a_tr)
 
         # 3. Cold stress
         if tr_cold_stress == 0:
