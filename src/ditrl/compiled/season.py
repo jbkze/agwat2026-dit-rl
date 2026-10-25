@@ -108,9 +108,11 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     s.temp_min = temp_min
     s.et0 = et0
 
-    th = s.th.copy()
-    th_fc_adj = s.th_fc_Adj.copy()
-    dzsum = s.dzsum.copy()
+    # views of the state's arrays ([:] gives the array type the ports take), no copies: th and
+    # th_fc_adj are only read until drainage returns a new th, and the runoff caps dzsum in place
+    th = s.th[:]
+    th_fc_adj = s.th_fc_Adj[:]
+    dzsum = s.dzsum[:]
     prof = with_dzsum(prof0, dzsum)
 
     # 2. root development (1. groundwater table: none)
@@ -206,7 +208,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     s.surface_storage = surface_storage
     s.evap_z = evap_z
     # 13. transpiration (changes th and the aeration days per compartment in place)
-    aer_days_comp = s.aer_days_comp.copy()
+    aer_days_comp = s.aer_days_comp[:]
     tr = transpiration(
         prof, n_comp, z_top, c.MaxCanopyCD, c.Kcb, c.fage, c.a_Tr, c.TrColdStress, c.GDD_up,
         c.GDD_lo, c.LagAer, c.Zmin, c.Aer, c.p_up, c.p_lo, c.ETadj, c.beta, c.fshape_w, c.SxTop,
@@ -230,7 +232,6 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     s.canopy_cover = tr[12]
     s.tr_ratio = tr[13]
     s.t_pot = tr_pot
-    s.aer_days_comp[:] = aer_days_comp
     gw_in = 0.0  # 14. groundwater inflow: no water table
     # 15. reference harvest index
     hi_ref, yield_form, pct_lag_phase = HIref_current_day(
@@ -294,7 +295,6 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
         s.taw = rz[4]
 
     s.th[:] = th
-    s.dzsum[:] = dzsum
 
     # outputs of the day
     ws_row[0] = t
