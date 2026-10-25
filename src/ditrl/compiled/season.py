@@ -95,8 +95,8 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
          ws_row, wf_row, cg_row, wst_row, final, rz_row):
     """One day of AquaCrop's daily step for the state `s` and crop `c`, in the order of the fork.
     Writes the output rows of the day and, at harvest, the final values (the record `rz_row`
-    keeps the season's static root zone between days). Returns True when the season is
-    finished."""
+    keeps the season's static root zone between days and holds the buffers of drainage and
+    infiltration). Returns True when the season is finished."""
     temp_min = weather[0]
     temp_max = weather[1]
     precipitation = weather[2]
@@ -149,10 +149,11 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     s.z_root = z_root if growing_season else 0.0
     pre_irr = 0.0  # 3. pre-irrigation: only with net irrigation (method 4)
 
-    # 4. drainage (its new water contents go into the state's array, whose views need no
-    # reference counting in the ports that follow, as the profile)
+    # 4. drainage, into the season's buffers (no allocation); its new water contents go into the
+    # state's array, whose views need no reference counting in the ports that follow
     th_new, deep_perc, flux_out = drainage(th, th_fc_adj, prof.th_fc, prof.th_s, prof.tau,
-                                           prof.dz, prof.dzsum, prof.Ksat)
+                                           prof.dz, prof.dzsum, prof.Ksat, rz_row.th_new[:],
+                                           rz_row.flux_out[:])
     _copy_into(th, th_new)
     # 5. surface runoff (may cap dzsum in place, as the fork does)
     runoff, infl, day_submerged = rainfall_partition(
@@ -173,7 +174,8 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     # 7. infiltration
     th_new, surface_storage, deep_perc, runoff, infl, flux_out = infiltration(
         prof.Ksat, prof.tau, prof.th_s, prof.th_fc, prof.dz, s.surface_storage, th_fc_adj, th,
-        infl, irr_today, app_eff, bunds, z_bund, flux_out, deep_perc, runoff, growing_season)
+        infl, irr_today, app_eff, bunds, z_bund, flux_out, deep_perc, runoff, growing_season,
+        th_new)
     _copy_into(th, th_new)
     s.surface_storage = surface_storage
     cap_rise = 0.0  # 8. capillary rise: no water table
@@ -674,11 +676,14 @@ class SeasonBatch:
         self.record_outputs = record_outputs
         for key, value in arrays.items():
             setattr(self, key, value)
-        # each season's static root zone, kept between days; its key makes a stale row harmless,
-        # so a restarted season needs no reset. One record per season, as the profile: views of
-        # a record's fields need no reference counting (profile_record)
+        # each season's static root zone (row), kept between days; its key makes a stale row
+        # harmless, so a restarted season needs no reset. Next to it the buffers that drainage
+        # and infiltration fill every day. One record per season, as the site's arrays: views of
+        # a record's fields need no reference counting (site_record)
         n_comp = self.prof.dtype["dz"].shape[0]
-        self.rz_cache = np.zeros(len(self.state), [("row", np.float64, (cache_width(n_comp),))])
+        self.rz_cache = np.zeros(len(self.state), [("row", np.float64, (cache_width(n_comp),)),
+                                                   ("th_new", np.float64, (n_comp,)),
+                                                   ("flux_out", np.float64, (n_comp,))])
         self.rz_cache["row"] = -1.0
         if not record_outputs:  # one row per season and table, overwritten every day
             n = len(self.state)

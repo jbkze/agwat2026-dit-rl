@@ -4,6 +4,10 @@ Water above field capacity drains downwards, compartment by compartment, limited
 ability of each compartment and by its saturated hydraulic conductivity. The soil profile comes as
 plain arrays per compartment. Every arithmetic operation keeps the order of the fork, because the
 results must match it bit for bit.
+
+The fork returns the new water contents and the fluxes in two new arrays of zeros. The port fills
+two arrays that the caller passes in, after setting them to zero, so that the daily step needs no
+allocation.
 """
 
 import numpy as np
@@ -14,6 +18,7 @@ PROFILE = f8[:]  # one value per soil compartment
 SIGNATURE = (
     f8[:], f8[:],                                         # th, th_fc_adj
     PROFILE, PROFILE, PROFILE, PROFILE, PROFILE, PROFILE,  # th_fc, th_s, tau, dz, dzsum, ksat
+    f8[:], f8[:],                                         # new th and flux out (filled here)
 )
 
 
@@ -39,12 +44,14 @@ def _drainage_ability(th, th_fc_adj, cth_s, cth_fc, ctau):
 
 
 @njit(SIGNATURE, cache=True, error_model="numpy")
-def drainage(th_init, th_fc_adj, th_fc, th_s, tau, dz, dzsum, ksat):
-    """Drainage of one day. Returns the same values as the fork: the new water contents (a new
-    array), the deep percolation (mm) and the flux out of each compartment (mm)."""
+def drainage(th_init, th_fc_adj, th_fc, th_s, tau, dz, dzsum, ksat, thnew, flux_out):
+    """Drainage of one day. Returns the same values as the fork: the new water contents (in
+    `thnew`), the deep percolation (mm) and the flux out of each compartment (mm, in `flux_out`).
+    Neither array may be `th_init`."""
     n = th_init.shape[0]
-    thnew = np.zeros(n)
-    flux_out = np.zeros(n)
+    for ii in range(n):  # np.zeros(n) in the fork
+        thnew[ii] = 0.0
+        flux_out[ii] = 0.0
     drainsum = 0.0
 
     for ii in range(n):
@@ -155,6 +162,9 @@ def drainage(th_init, th_fc_adj, th_fc, th_s, tau, dz, dzsum, ksat):
 
 
 def call_from_fork(prof, th_init, th_fc_adj_init):
-    """Drop-in replacement with the fork's arguments: unpacks the profile and calls the port."""
+    """Drop-in replacement with the fork's arguments: unpacks the profile and calls the port with
+    two new arrays for its results."""
+    n = len(th_init)
     return drainage(th_init, th_fc_adj_init,
-                    prof.th_fc, prof.th_s, prof.tau, prof.dz, prof.dzsum, prof.Ksat)
+                    prof.th_fc, prof.th_s, prof.tau, prof.dz, prof.dzsum, prof.Ksat,
+                    np.zeros(n), np.zeros(n))
