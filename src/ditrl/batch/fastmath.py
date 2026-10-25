@@ -406,10 +406,16 @@ def tanh32_array(z):
 LANES = 16   # floats per AVX-512 register
 
 
+UNROLL = 4   # vectors per pass of the loop, their operations interleaved
+
+
 def _vec_tanh_codegen(context, builder, signature, args):
     """IR of tanh32_vec_into: tanh32's operations on <16 x float>, the 32-entry tables looked up
     with a two-register permute (vpermi2ps) instead of a gather, one division per lane (the one
-    its branch needs), the last lanes masked."""
+    its branch needs). The loop takes UNROLL vectors per pass and emits each step for all of them
+    before the next step: a single vector is one long chain of dependent operations, and the
+    processor overlaps far more of them when the independent ones stand side by side. The last
+    vectors go one at a time, the last lanes masked."""
     i1, i32, i64 = ir.IntType(1), ir.IntType(32), ir.IntType(64)
     f32 = ir.FloatType()
     vf = ir.VectorType(f32, LANES)
@@ -418,7 +424,7 @@ def _vec_tanh_codegen(context, builder, signature, args):
     vptr = vf.as_pointer()
     mod = builder.module
     fn = cgutils.get_or_insert_function
-    fma = fn(mod, ir.FunctionType(vf, [vf] * 3), "llvm.fma.v16f32")
+    fma_fn = fn(mod, ir.FunctionType(vf, [vf] * 3), "llvm.fma.v16f32")
     load = fn(mod, ir.FunctionType(vf, [vptr, i32, vb, vf]), "llvm.masked.load.v16f32.p0v16f32")
     store = fn(mod, ir.FunctionType(ir.VoidType(), [vf, vptr, i32, vb]),
                "llvm.masked.store.v16f32.p0v16f32")
@@ -437,68 +443,98 @@ def _vec_tanh_codegen(context, builder, signature, args):
         vals = [float(v) for v in values]
         return ir.Constant(vf, vals[:LANES]), ir.Constant(vf, vals[LANES:])
 
+    def each(f, *columns):   # one step for every vector of the pass
+        return [f(*values) for values in zip(*columns)]
+
+    def fma(a, b, c):
+        return builder.call(fma_fn, [a, b, c])
+
     hi_tab, lo_tab = table(_EXP2_32_HI), table(_EXP2_32_LO)
     lane = ir.Constant(ir.VectorType(i64, LANES), list(range(LANES)))
     align = ir.Constant(i32, 4)
     zero = cf(0.0)
     one, two, half, ten = cf(_ONE), cf(_TWO), cf(_HALF), cf(_TEN)
-    n_vec = builder.udiv(builder.add(n, ir.Constant(i64, LANES - 1)), ir.Constant(i64, LANES))
-    with cgutils.for_range(builder, n_vec) as loop:
-        at = builder.mul(loop.index, ir.Constant(i64, LANES))
-        left = builder.sub(n, at)
-        splat = builder.insert_element(ir.Constant(ir.VectorType(i64, LANES), ir.Undefined), left,
-                                       ir.Constant(i32, 0))
-        splat = builder.shuffle_vector(splat, splat, ir.Constant(vi, [0] * LANES))
-        mask = builder.icmp_unsigned("<", lane, splat)
-        sp = builder.bitcast(builder.gep(src.data, [at]), vptr)
-        dp = builder.bitcast(builder.gep(dst.data, [at]), vptr)
-        x = builder.call(load, [sp, align, mask, zero])
-        bits = builder.bitcast(x, vi)
-        abits = builder.and_(bits, ci(0x7FFFFFFF))
-        a = builder.bitcast(abits, vf)
-        s = builder.select(builder.icmp_unsigned("==", bits, abits), one, cf(-1.0))
-        a2 = builder.fmul(a, a)
-        a3 = builder.fmul(a2, a)
-        near = builder.fcmp_ordered("<", a, cf(_NINE_TENTHS))
-        c0 = builder.select(near, cf(_P0), cf(_R0))
-        c1 = builder.select(near, cf(_P1), cf(_R1))
-        c2 = builder.select(near, cf(_P2), cf(_R2))
-        d0 = builder.select(near, cf(_Q0), cf(_S0))
-        d1 = builder.select(near, cf(_Q1), cf(_S1))
-        inner = builder.call(fma, [a2, c0, builder.fneg(c1)])
-        num = builder.fmul(builder.call(fma, [a2, inner, builder.fneg(c2)]), a3)
-        den = builder.call(fma, [a2, d0, d1])
-        ae = builder.select(builder.fcmp_ordered("<=", a, ten), a, ten)
-        ae = builder.select(builder.fcmp_ordered("<", ae, one), one, ae)
-        a2x = builder.fadd(ae, ae)
-        nn = builder.fptosi(builder.fadd(builder.fmul(a2x, cf(_INV_LN2_32)), half), vi)
-        nf = builder.sitofp(nn, vf)
-        mnf = builder.sitofp(builder.sub(ci(0), nn), vf)
-        hi = builder.call(fma, [builder.fneg(nf), cf(_LN2_32_HI), a2x])
-        r = builder.call(fma, [mnf, cf(_LN2_32_LO), hi])
-        q = builder.fadd(builder.call(fma, [builder.fmul(r, r),
-                                            builder.call(fma, [r, cf(_SIXTH), half]),
-                                            builder.fmul(mnf, cf(_LN2_32_LO))]), hi)
-        j = builder.and_(nn, ci(31))
-        m = builder.ashr(nn, ci(5))
-        m1 = builder.ashr(m, ci(1))
-        t1 = builder.call(perm, [hi_tab[0], j, hi_tab[1]])
-        t2 = builder.call(perm, [lo_tab[0], j, lo_tab[1]])
-        scale1 = builder.bitcast(builder.shl(builder.add(m1, ci(127)), ci(23)), vf)
-        scale2 = builder.bitcast(builder.shl(builder.add(builder.sub(m, m1), ci(127)), ci(23)), vf)
-        e = builder.fmul(builder.fadd(builder.call(fma, [builder.fadd(t2, t1), q, t2]), t1), scale1)
-        big = builder.call(fma, [scale2, e, one])
+    all_lanes = ir.Constant(vb, [1] * LANES)
+
+    def tanh_at(starts, masks):
+        """tanh of the vectors at the given element offsets."""
+        sps = [builder.bitcast(builder.gep(src.data, [at]), vptr) for at in starts]
+        dps = [builder.bitcast(builder.gep(dst.data, [at]), vptr) for at in starts]
+        x = each(lambda p, mk: builder.call(load, [p, align, mk, zero]), sps, masks)
+        bits = each(lambda v: builder.bitcast(v, vi), x)
+        abits = each(lambda v: builder.and_(v, ci(0x7FFFFFFF)), bits)
+        a = each(lambda v: builder.bitcast(v, vf), abits)
+        s = each(lambda b, ab: builder.select(builder.icmp_unsigned("==", b, ab), one, cf(-1.0)),
+                 bits, abits)
+        a2 = each(lambda v: builder.fmul(v, v), a)
+        a3 = each(lambda v2, v: builder.fmul(v2, v), a2, a)
+        near = each(lambda v: builder.fcmp_ordered("<", v, cf(_NINE_TENTHS)), a)
+        c0 = each(lambda c: builder.select(c, cf(_P0), cf(_R0)), near)
+        c1 = each(lambda c: builder.select(c, cf(_P1), cf(_R1)), near)
+        c2 = each(lambda c: builder.select(c, cf(_P2), cf(_R2)), near)
+        d0 = each(lambda c: builder.select(c, cf(_Q0), cf(_S0)), near)
+        d1 = each(lambda c: builder.select(c, cf(_Q1), cf(_S1)), near)
+        inner = each(lambda v2, k0, k1: fma(v2, k0, builder.fneg(k1)), a2, c0, c1)
+        num = each(lambda v2, k, k2, v3: builder.fmul(fma(v2, k, builder.fneg(k2)), v3),
+                   a2, inner, c2, a3)
+        den = each(lambda v2, k0, k1: fma(v2, k0, k1), a2, d0, d1)
+        ae = each(lambda v: builder.select(builder.fcmp_ordered("<=", v, ten), v, ten), a)
+        ae = each(lambda v: builder.select(builder.fcmp_ordered("<", v, one), one, v), ae)
+        a2x = each(lambda v: builder.fadd(v, v), ae)
+        nn = each(lambda v: builder.fptosi(builder.fadd(builder.fmul(v, cf(_INV_LN2_32)), half),
+                                           vi), a2x)
+        nf = each(lambda v: builder.sitofp(v, vf), nn)
+        mnf = each(lambda v: builder.sitofp(builder.sub(ci(0), v), vf), nn)
+        hi = each(lambda f, v: fma(builder.fneg(f), cf(_LN2_32_HI), v), nf, a2x)
+        r = each(lambda mf, h: fma(mf, cf(_LN2_32_LO), h), mnf, hi)
+        q = each(lambda rr, mf, h: builder.fadd(fma(builder.fmul(rr, rr),
+                                                    fma(rr, cf(_SIXTH), half),
+                                                    builder.fmul(mf, cf(_LN2_32_LO))), h),
+                 r, mnf, hi)
+        j = each(lambda v: builder.and_(v, ci(31)), nn)
+        m = each(lambda v: builder.ashr(v, ci(5)), nn)
+        m1 = each(lambda v: builder.ashr(v, ci(1)), m)
+        t1 = each(lambda jj: builder.call(perm, [hi_tab[0], jj, hi_tab[1]]), j)
+        t2 = each(lambda jj: builder.call(perm, [lo_tab[0], jj, lo_tab[1]]), j)
+        scale1 = each(lambda v: builder.bitcast(builder.shl(builder.add(v, ci(127)), ci(23)), vf),
+                      m1)
+        scale2 = each(lambda v, v1: builder.bitcast(
+            builder.shl(builder.add(builder.sub(v, v1), ci(127)), ci(23)), vf), m, m1)
+        e = each(lambda b1, b2, qq, sc: builder.fmul(builder.fadd(fma(builder.fadd(b2, b1), qq, b2),
+                                                                  b1), sc),
+                 t1, t2, q, scale1)
+        big = each(lambda sc, ee: fma(sc, ee, one), scale2, e)
         # one division per lane: num / den for |x| <= 1, 2 / big above (the same quotients)
-        rational = builder.fcmp_ordered("<=", a, one)
-        quotient = builder.fdiv(builder.select(rational, num, two),
-                                builder.select(rational, den, big))
-        y = builder.select(rational, builder.fadd(a, quotient), builder.fsub(one, quotient))
-        y = builder.select(builder.fcmp_ordered(">", a, ten), one, y)
-        res = builder.fmul(s, y)
-        res = builder.select(builder.icmp_unsigned("<", abits, ci(0x39000000)), x, res)
-        quiet = builder.bitcast(builder.or_(bits, ci(0x00400000)), vf)
-        res = builder.select(builder.icmp_unsigned(">", abits, ci(0x7F800000)), quiet, res)
-        builder.call(store, [res, dp, align, mask])
+        rational = each(lambda v: builder.fcmp_ordered("<=", v, one), a)
+        quotient = each(lambda rt, nm, dn, bg: builder.fdiv(builder.select(rt, nm, two),
+                                                            builder.select(rt, dn, bg)),
+                        rational, num, den, big)
+        y = each(lambda rt, v, qq: builder.select(rt, builder.fadd(v, qq), builder.fsub(one, qq)),
+                 rational, a, quotient)
+        y = each(lambda v, yy: builder.select(builder.fcmp_ordered(">", v, ten), one, yy), a, y)
+        res = each(lambda ss, yy: builder.fmul(ss, yy), s, y)
+        res = each(lambda ab, xx, rr: builder.select(builder.icmp_unsigned("<", ab, ci(0x39000000)),
+                                                     xx, rr), abits, x, res)
+        quiet = each(lambda b: builder.bitcast(builder.or_(b, ci(0x00400000)), vf), bits)
+        res = each(lambda ab, qq, rr: builder.select(builder.icmp_unsigned(">", ab, ci(0x7F800000)),
+                                                     qq, rr), abits, quiet, res)
+        each(lambda rr, p, mk: builder.call(store, [rr, p, align, mk]), res, dps, masks)
+
+    step = ir.Constant(i64, UNROLL * LANES)
+    passes = builder.udiv(n, step)
+    with cgutils.for_range(builder, passes) as loop:
+        at = builder.mul(loop.index, step)
+        tanh_at([builder.add(at, ir.Constant(i64, u * LANES)) for u in range(UNROLL)],
+                [all_lanes] * UNROLL)
+    done = builder.mul(passes, step)
+    rest = builder.udiv(builder.add(builder.sub(n, done), ir.Constant(i64, LANES - 1)),
+                        ir.Constant(i64, LANES))
+    with cgutils.for_range(builder, rest) as loop:
+        at = builder.add(done, builder.mul(loop.index, ir.Constant(i64, LANES)))
+        splat = builder.insert_element(ir.Constant(ir.VectorType(i64, LANES), ir.Undefined),
+                                       builder.sub(n, at), ir.Constant(i32, 0))
+        splat = builder.shuffle_vector(splat, splat, ir.Constant(vi, [0] * LANES))
+        tanh_at([at], [builder.icmp_unsigned("<", lane, splat)])
     return context.get_dummy_value()
 
 
@@ -549,11 +585,28 @@ def _mismatches():
     return bad.sum(axis=0)
 
 
+@njit(parallel=True, cache=True)
+def _vec_mismatches():
+    """Inputs among all 2^32 for which tanh32_vec_into differs from the library."""
+    n_chunks = (1 << 32) // _CHUNK
+    bad = np.zeros(n_chunks, np.int64)
+    for c in prange(n_chunks):
+        x = (np.arange(_CHUNK, dtype=np.uint32) + np.uint32(c * _CHUNK)).view(np.float32)
+        t = np.empty_like(x)
+        tanh32_vec_into(x, t)
+        for i in range(_CHUNK):
+            if _differ(t[i], np.tanh(x[i])):
+                bad[c] += 1
+    return bad.sum()
+
+
 def verify():
-    """Compare tanh32 and exp32 with numba's np.tanh and np.exp on all 2^32 float32 bit patterns,
-    in parallel. Returns (tanh mismatches, exp mismatches); a NaN counts as equal to any NaN."""
+    """Compare tanh32 (with AVX-512 also its 16-wide form) and exp32 with numba's np.tanh and
+    np.exp on all 2^32 float32 bit patterns, in parallel. Returns (tanh mismatches, exp
+    mismatches); a NaN counts as equal to any NaN."""
     bad = _mismatches()
-    return int(bad[0]), int(bad[1])
+    vec = int(_vec_mismatches()) if HAS_AVX512 else 0
+    return int(bad[0]) + vec, int(bad[1])
 
 
 @njit(parallel=True, cache=True)
