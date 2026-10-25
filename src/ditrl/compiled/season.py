@@ -27,7 +27,8 @@ from ditrl.compiled.harvest_index import harvest_index
 from ditrl.compiled.HIref_current_day import HIref_current_day
 from ditrl.compiled.infiltration import infiltration
 from ditrl.compiled.irrigation import irrigation
-from ditrl.compiled.rainfall_partition import rainfall_partition
+from ditrl.compiled.rainfall_partition import (compartment_weights, curve_number,
+                                               rainfall_partition)
 from ditrl.compiled.root_development import root_development
 from ditrl.compiled.soil_evaporation import soil_evaporation
 from ditrl.compiled.transpiration import transpiration
@@ -76,15 +77,15 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     precipitation = weather[2]
     et0 = weather[3]
     (z_top, n_comp, soil_cn, adj_cn, z_cn, z_germ, evap_z_min, evap_z_max, rew, kex, fwcc,
-     f_wrel_exp, f_evap) = soil
+     f_wrel_exp, f_evap, cn_weights) = soil
     (irr_method, smt, app_eff, max_irr, irr_interval, schedule, max_irr_season, wet_surf,
      net_irr_smt) = irr
 
     growing_season = in_window and (not s.crop_mature) and (not s.crop_dead)
     if growing_season:
-        sr_inhb, bunds, z_bund, cn_adj_pct, mulches, f_mulch, mulch_pct = field_season
+        sr_inhb, bunds, z_bund, cn, cn_bot, cn_top, mulches, f_mulch, mulch_pct = field_season
     else:
-        sr_inhb, bunds, z_bund, cn_adj_pct, mulches, f_mulch, mulch_pct = field_fallow
+        sr_inhb, bunds, z_bund, cn, cn_bot, cn_top, mulches, f_mulch, mulch_pct = field_fallow
 
     # time counters
     if growing_season:
@@ -124,8 +125,8 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
                                        prof.dzsum, prof.Ksat)
     # 5. surface runoff (may cap dzsum in place, as the fork does)
     runoff, infl, day_submerged = rainfall_partition(
-        precipitation, th, s.day_submerged, sr_inhb, bunds, z_bund, cn_adj_pct, soil_cn, adj_cn,
-        z_cn, n_comp, dzsum, prof.th_wp, prof.th_fc)
+        precipitation, th, s.day_submerged, sr_inhb, bunds, z_bund, cn, cn_bot, cn_top, adj_cn,
+        z_cn, n_comp, dzsum, cn_weights, prof.th_wp, prof.th_fc)
     s.day_submerged = day_submerged
     # the root zone of the day: every later step reads it with the same root depth and profile
     rzs = root_zone_static_cached(prof, s.z_root, z_top, c.Zmin, c.Aer, rz_row)
@@ -474,13 +475,17 @@ def _check(model, first) -> None:
         raise ValueError("all seasons of a batch need simulation periods of equal length")
 
 
-def _field(fm) -> tuple:
-    return (bool(fm.sr_inhb), bool(fm.bunds), float(fm.z_bund), float(fm.curve_number_adj_pct),
+def _field(fm, soil) -> tuple:
+    """Field management, with the curve number of the field and its bounds in place of the change
+    of the soil's curve number."""
+    return (bool(fm.sr_inhb), bool(fm.bunds), float(fm.z_bund),
+            *curve_number(float(soil.cn), float(fm.curve_number_adj_pct)),
             bool(fm.mulches), float(fm.f_mulch), float(fm.mulch_pct))
 
 
 def _site_setup(model) -> dict:
-    """Soil and management, shared by every season of a site."""
+    """Soil and management, shared by every season of a site, with the values the daily step
+    would otherwise compute every day from them."""
     p = model._param_struct
     soil, im = p.Soil, p.IrrMngt
     return {
@@ -488,9 +493,10 @@ def _site_setup(model) -> dict:
         "soil": (float(soil.z_top), int(soil.nComp), float(soil.cn), float(soil.adj_cn),
                  float(soil.z_cn), float(soil.z_germ), float(soil.evap_z_min),
                  float(soil.evap_z_max), float(soil.rew), float(soil.kex), float(soil.fwcc),
-                 float(soil.f_wrel_exp), float(soil.f_evap)),
-        "field_season": _field(p.FieldMngt),
-        "field_fallow": _field(p.FallowFieldMngt),
+                 float(soil.f_wrel_exp), float(soil.f_evap),
+                 compartment_weights(soil.Profile.dzsum, float(soil.z_cn))),
+        "field_season": _field(p.FieldMngt, soil),
+        "field_fallow": _field(p.FallowFieldMngt, soil),
         "irr": (int(im.irrigation_method), np.asarray(im.SMT, float), float(im.AppEff),
                 float(im.MaxIrr), int(im.IrrInterval), np.asarray(im.Schedule, float),
                 float(im.MaxIrrSeason), float(im.WetSurf), float(im.NetIrrSMT)),
