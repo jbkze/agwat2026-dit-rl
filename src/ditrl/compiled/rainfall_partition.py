@@ -13,7 +13,7 @@ the profile. The port changes the same array in the same way.
 import numpy as np
 from numba import b1, f8, i8, njit
 
-from ditrl.compiled.pyfloat import c_pow  # CPython's ** (see pyfloat)
+from ditrl.compiled.fastpow import pow64  # CPython's ** (see fastpow)
 
 PROFILE = f8[:]  # one value per soil compartment
 
@@ -38,8 +38,8 @@ def rainfall_partition(precipitation, th, day_submerged, sr_inhb, bunds, z_bund,
             # bounds of the curve number for dry and wet soil (round: half to even, as CPython);
             # the fork computes each power and the constant 1e-14 twice, with the same result
             e_14 = np.exp(-14 * np.log(10))
-            cn_2 = c_pow(cn, 2.0)
-            cn_3 = c_pow(cn, 3.0)
+            cn_2 = pow64(cn, 2.0)
+            cn_3 = pow64(cn, 3.0)
             cn_bot = round(
                 1.4 * e_14
                 + (0.507 * cn)
@@ -93,7 +93,7 @@ def rainfall_partition(precipitation, th, day_submerged, sr_inhb, bunds, z_bund,
             runoff = 0.0
             infl = precipitation
         else:
-            runoff = c_pow(term, 2.0) / (precipitation + (1 - (5 / 100)) * s)
+            runoff = pow64(term, 2.0) / (precipitation + (1 - (5 / 100)) * s)
             infl = precipitation - runoff
     else:
         # bunds on the field, so no surface runoff

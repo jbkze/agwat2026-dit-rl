@@ -9,7 +9,8 @@ arithmetic operation keeps the order of the fork, because the results must match
 import numpy as np
 from numba import b1, f8, i8, njit
 
-from ditrl.compiled.pyfloat import c_pow, round_digits  # CPython's round and ** (see pyfloat)
+from ditrl.compiled.fastpow import pow64  # CPython's ** (see fastpow)
+from ditrl.compiled.pyfloat import round_digits  # CPython's round (see pyfloat)
 
 PROFILE = f8[:]  # one value per soil compartment
 
@@ -147,7 +148,7 @@ def soil_evaporation(
             else:
                 mult = 1.0
             es_pot = es_pot * (1 - ccx_act * (fwcc / 100) * mult)
-            ccx_act_adj = (1.72 * ccx_act) - c_pow(ccx_act, 2.0) + 0.3 * c_pow(ccx_act, 3.0)
+            ccx_act_adj = (1.72 * ccx_act) - pow64(ccx_act, 2.0) + 0.3 * pow64(ccx_act, 3.0)
             es_pot_min = kex * (1 - ccx_act_adj) * et0
             if es_pot_min < 0:
                 es_pot_min = 0.0

@@ -15,7 +15,7 @@ sum is never used and the port leaves it out.
 import numpy as np
 from numba import f8, i8, njit
 
-from ditrl.compiled.pyfloat import c_pow  # CPython's ** (see pyfloat)
+from ditrl.compiled.fastpow import pow64  # CPython's ** (see fastpow)
 
 PROFILE = f8[:]  # one value per soil compartment
 
@@ -58,7 +58,7 @@ def capillary_rise(dz, dzsum, z_mid, ksat, a_cr, b_cr, th_wp, th_fc, fshape_cr,
     while (round(max_cr * 1000) > 0) and (compi > -1) and (round(flux_out[compi] * 1000) == 0):
         # driving force
         if (th[compi] >= th_wp[compi]) and (fshape_cr > 0):
-            df = 1 - c_pow((th[compi] - th_wp[compi]) / (th_fc_adj[compi] - th_wp[compi]),
+            df = 1 - pow64((th[compi] - th_wp[compi]) / (th_fc_adj[compi] - th_wp[compi]),
                            fshape_cr)
             if df > 1:
                 df = 1.0

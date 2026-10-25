@@ -14,7 +14,8 @@ import numpy as np
 from numba import b1, f8, i8, njit
 
 from ditrl.compiled.germination import first_at_least
-from ditrl.compiled.pyfloat import c_pow, numpy_round, numpy_sum
+from ditrl.compiled.fastpow import pow64
+from ditrl.compiled.pyfloat import numpy_round, numpy_sum
 
 PROFILE = f8[:]  # one value per soil compartment
 LAYERS = i8[:]   # soil layer of each compartment, numbered from 1
@@ -116,7 +117,7 @@ def root_development(
             zr_old = z_ini
         else:
             x = (t_old - t0) / (tmax - t0)
-            zr_old = z_ini + (zmax - z_ini) * c_pow(x, 1 / fshape_r)
+            zr_old = z_ini + (zmax - z_ini) * pow64(x, 1 / fshape_r)
         if zr_old < zmin:
             zr_old = zmin
 
@@ -127,7 +128,7 @@ def root_development(
             zr = z_ini
         else:
             x = (t_adj - t0) / (tmax - t0)
-            zr = z_ini + (zmax - z_ini) * c_pow(x, 1 / fshape_r)
+            zr = z_ini + (zmax - z_ini) * pow64(x, 1 / fshape_r)
         if zr < zmin:
             zr = zmin
         d_zr = zr - zr_old

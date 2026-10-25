@@ -15,7 +15,7 @@ from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_
 from ditrl.compiled.water_stress import water_stress
 from numba import b1, f8, i8, njit, types
 
-from ditrl.compiled.pyfloat import c_pow  # CPython's ** (see pyfloat)
+from ditrl.compiled.fastpow import pow64  # CPython's ** (see fastpow)
 
 # The fork's soil profile as numba types it at run time: contiguous arrays.
 PROFILE_NT = types.NamedTuple([types.Array(t.dtype, 1, "C") for _, t in SoilProfileNT_spec],
@@ -264,7 +264,7 @@ def canopy_cover(
                     if stress_sen > 0.99999:
                         cdc_adj = 0.0001
                     else:
-                        cdc_adj = (1 - c_pow(stress_sen, 8.0)) * crop_cdc
+                        cdc_adj = (1 - pow64(stress_sen, 8.0)) * crop_cdc
                     if ccx_early_sen < 0.001:
                         cc_sen = 0.0
                     else:
@@ -323,11 +323,11 @@ def canopy_cover(
                 ccx_act_ns = cc_ns
 
         # canopy cover adjusted for micro-advective effects
-        cc_adj = (1.72 * cc) - c_pow(cc, 2.0) + (0.3 * c_pow(cc, 3.0))
+        cc_adj = (1.72 * cc) - pow64(cc, 2.0) + (0.3 * pow64(cc, 3.0))
         if cc_ns == cc and cc != 0.0:  # the same bits (a zero may carry either sign)
             cc_adj_ns = cc_adj
         else:
-            cc_adj_ns = (1.72 * cc_ns) - c_pow(cc_ns, 2.0) + (0.3 * c_pow(cc_ns, 3.0))
+            cc_adj_ns = (1.72 * cc_ns) - pow64(cc_ns, 2.0) + (0.3 * pow64(cc_ns, 3.0))
     else:
         cc = 0.0
         cc_adj = 0.0
