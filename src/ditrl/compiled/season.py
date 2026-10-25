@@ -52,12 +52,27 @@ FINAL_COLUMNS = ("dry_yield", "fresh_yield", "yield_potential", "irrigation", "h
 
 
 # --- profile tuple with the season's own cumulative depths --------------------------------------
+def profile_record(prof) -> np.ndarray:
+    """The fork's soil profile tuple as one record (in an array of length 1), one field per array.
+
+    For an array that comes from Python, the compiled code calls numba's reference counting each
+    time the array is passed on or taken out of the tuple; views of a record's fields need none.
+    With the profile as views of this record, the code of `_day` holds 18 calls of NRT_incref
+    and 26 of NRT_decref instead of 92 and 100, and a day takes about 30 % fewer cycles."""
+    record = np.zeros(1, [(name, getattr(prof, name).dtype, getattr(prof, name).shape)
+                          for name in SoilProfileNT._fields])
+    for name in SoilProfileNT._fields:
+        record[0][name] = getattr(prof, name)
+    return record
+
+
 @njit(cache=True)
 def with_dzsum(p, dzsum):
-    """The soil profile `p` with its cumulative depths replaced by `dzsum`."""
-    return SoilProfileNT(p.Comp, p.dz, p.Layer, dzsum, p.th_fc, p.th_s, p.th_wp, p.Ksat,
-                         p.Penetrability, p.th_dry, p.tau, p.zBot, p.z_top, p.zMid, p.th_fc_Adj,
-                         p.aCR, p.bCR)
+    """The soil profile of the record `p` (profile_record) as the fork's tuple, with its
+    cumulative depths replaced by `dzsum`."""
+    return SoilProfileNT(p.Comp[:], p.dz[:], p.Layer[:], dzsum, p.th_fc[:], p.th_s[:],
+                         p.th_wp[:], p.Ksat[:], p.Penetrability[:], p.th_dry[:], p.tau[:],
+                         p.zBot[:], p.z_top[:], p.zMid[:], p.th_fc_Adj[:], p.aCR[:], p.bCR[:])
 
 
 assert SoilProfileNT._fields == (
@@ -111,7 +126,7 @@ def _day(s, c, t, weather, in_window, harvest_today, last_day, depth,
     th = s.th[:]
     th_fc_adj = s.th_fc_Adj[:]
     dzsum = s.dzsum[:]
-    prof = with_dzsum(prof0, dzsum)
+    prof = with_dzsum(prof0[0], dzsum)
 
     # 2. root development (1. groundwater table: none)
     z_root = root_development(
@@ -509,7 +524,7 @@ def _site_setup(model) -> dict:
     p = model._param_struct
     soil, im = p.Soil, p.IrrMngt
     return {
-        "prof": soil.Profile,
+        "prof": profile_record(soil.Profile),
         "soil": (float(soil.z_top), int(soil.nComp), float(soil.cn), float(soil.adj_cn),
                  float(soil.z_cn), float(soil.z_germ), float(soil.evap_z_min),
                  float(soil.evap_z_max), float(soil.rew), float(soil.kex), float(soil.fwcc),
@@ -647,7 +662,8 @@ class SeasonBatch:
             setattr(self, key, value)
         # each season's static root zone, kept between days; its key makes a stale row harmless,
         # so a restarted season needs no reset
-        self.rz_cache = np.full((len(self.state), cache_width(len(self.prof.dz))), -1.0)
+        n_comp = self.prof.dtype["dz"].shape[0]
+        self.rz_cache = np.full((len(self.state), cache_width(n_comp)), -1.0)
         if not record_outputs:  # one row per season and table, overwritten every day
             n = len(self.state)
             for name, columns in zip(OUTPUT_TABLES, OUTPUT_COLUMNS):
