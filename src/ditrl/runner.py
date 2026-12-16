@@ -7,6 +7,7 @@ where it stopped. A failed job writes `error.txt` and does not stop the others.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import os
 import platform
@@ -28,13 +29,30 @@ PACKAGES = ("aquacrop", "numpy", "pandas", "gymnasium", "stable-baselines3", "sb
 COMMIT_VARIABLE = "DITRL_COMMIT"   # set by the container build, which has no .git
 
 
-def git(*args: str) -> str:
-    """Output of a git command in the repository, or "" where there is no git."""
+def git(*args: str, cwd=REPO) -> str:
+    """Output of a git command in the repository (or in `cwd`), or "" where there is no git."""
     try:
-        out = subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True)
-    except FileNotFoundError:
+        out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    except (FileNotFoundError, NotADirectoryError):
         return ""
     return out.stdout.strip()
+
+
+def package_source(name: str) -> str:
+    """Where an installed package comes from: the git commit of a pinned install, or the local
+    checkout and its commit for an editable install (the AquaCrop fork during development)."""
+    try:
+        info = json.loads(metadata.distribution(name).read_text("direct_url.json") or "{}")
+    except metadata.PackageNotFoundError:
+        return ""
+    if "vcs_info" in info:
+        return f"{info['url']}@{info['vcs_info'].get('commit_id', '')}"
+    path = info.get("url", "").removeprefix("file://")
+    if not path:
+        return ""
+    commit = git("rev-parse", "HEAD", cwd=path)
+    dirty = bool(git("status", "--porcelain", "--untracked-files=no", cwd=path))
+    return f"{path}@{commit}" + (" with uncommitted changes" if dirty else "")
 
 
 def manifest(selection: list[str], shard: str | None, workers: int) -> dict:
@@ -52,6 +70,7 @@ def manifest(selection: list[str], shard: str | None, workers: int) -> dict:
         "host": platform.node(),
         "cpu_count": os.cpu_count(),
         "packages": {p: metadata.version(p) for p in PACKAGES},
+        "aquacrop_source": package_source("aquacrop"),   # the fork's version stays 3.0.8
     }
 
 
@@ -63,12 +82,15 @@ def _single_thread() -> None:
 
 
 def _keep_awake() -> None:
-    """Stop Windows from going to standby during a run (a laptop run stalled for two hours on
-    2026-09-24). Closing the lid still suspends."""
+    """Stop a laptop from going to sleep during a run (a laptop run stalled for two hours on
+    2026-09-24). On macOS `caffeinate` holds the assertion until this process ends. Closing the
+    lid still suspends."""
     if sys.platform == "win32":
         import ctypes
         continuous, system_required = 0x80000000, 0x00000001
         ctypes.windll.kernel32.SetThreadExecutionState(continuous | system_required)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
 
 
 def run_job(job: Job, plan: Plan, store: Store, commit: str) -> tuple[str, str]:

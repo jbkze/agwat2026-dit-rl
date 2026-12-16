@@ -6,8 +6,9 @@ requires-python = ">=3.10,<3.11"
 # Every version is pinned, so that a fresh install reproduces the runs. The container image
 # (Dockerfile) pins the rest of the environment.
 dependencies = [
-    # AquaCrop-OSPy 3.0.8 fork that exposes the leaf-expansion stress coefficient
-    "aquacrop @ git+https://github.com/jbkze/aquacrop-waterstress@818b78171ca37f5885b23dd6636f9bed1f9840b8",
+    # AquaCrop-OSPy 3.0.8 fork that exposes the leaf-expansion stress coefficient; b222371 compiles
+    # stage-2 soil evaporation with numba (bit-identical to 818b781, about 1.8 times faster)
+    "aquacrop @ git+https://github.com/jbkze/aquacrop-waterstress@b222371759caddf36b96db8fe622ea1ad054a0cc",
     "numpy==1.26.4",
     "pandas==2.2.2",
     "numba==0.60.0",
