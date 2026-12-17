@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import multiprocessing
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -142,9 +143,12 @@ def train_chunk(plan: Plan, store: Store, chunk: list[Job], envs: int, commit: s
     return len(chunk)
 
 
-def _worker(raw: dict, root: str, chunk: list[Job], envs: int, commit: str, number: int) -> int:
+def _worker(raw: dict, root: str, chunk: list[Job], envs: int, commit: str, number: int,
+            threads: int = 1) -> int:
+    import numba
     import torch
     torch.set_num_threads(1)
+    numba.set_num_threads(max(1, min(threads, numba.config.NUMBA_NUM_THREADS)))
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, force=True)
     return train_chunk(Plan(raw), Store(root), chunk, envs, commit, number)
 
@@ -178,9 +182,11 @@ def run(plan: Plan, store: Store, selection: list[str], max_agents: int, envs: i
     saved = {k: os.environ.get(k) for k in single}
     os.environ.update(single)
     try:
-        with ProcessPoolExecutor(workers) as pool:
+        # spawned, not forked (Linux's default): a forked process keeps the numba configuration of
+        # the parent, which has imported numba, and numba then refuses the thread count above
+        with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn")) as pool:
             futures = [pool.submit(_worker, plan.raw, str(store.root), chunk, envs, info["commit"],
-                                   number) for number, chunk in enumerate(chunks, 1)]
+                                   number, threads or 1) for number, chunk in enumerate(chunks, 1)]
             for future in as_completed(futures):
                 future.result()
     finally:
