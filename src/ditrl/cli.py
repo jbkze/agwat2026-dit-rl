@@ -125,17 +125,10 @@ def cmd_batch(args) -> None:
         args.workers)
 
 
-def cmd_getoptis(args) -> None:
-    from ditrl.oracle import getoptis
-    left = getoptis.run(Plan.load(args.plan), args.runs / "getoptis", args.workers, args.limit,
-                        args.shard)
-    raise SystemExit(0 if left == 0 or args.limit else 3)
-
-
-def cmd_cma(args) -> None:
-    from ditrl.oracle import getoptis
-    left = getoptis.run(Plan.load(args.plan), args.runs / "cma", args.workers, args.limit,
-                        args.shard, section="cma_oracle")
+def cmd_oracle(args) -> None:
+    from ditrl.oracle.run import run
+    left = run(Plan.load(args.plan), args.runs / args.command, args.workers, args.limit,
+               args.shard, args.section)
     raise SystemExit(0 if left == 0 or args.limit else 3)
 
 
@@ -188,20 +181,16 @@ def main() -> None:
                        help="1 collects as stable-baselines3 does; more changed learning "
                             "with the stepwise reward")
     batch.set_defaults(func=cmd_batch)
-    getoptis = commands.add_parser("getoptis", help="GET-OPTIS oracle of every year and budget")
-    getoptis.add_argument("action", choices=["oracle"])
-    getoptis.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 1) - 1))
-    getoptis.add_argument("--limit", type=int, help="only the first N open cases (smoke test)")
-    getoptis.add_argument("--shard", type=_shard_arg, metavar="I/N",
-                          help="only part I of N contiguous parts of the cases")
-    getoptis.set_defaults(func=cmd_getoptis)
-    cma = commands.add_parser("cma", help="CMA-ES oracle of every year, budget and action space")
-    cma.add_argument("action", choices=["oracle"])
-    cma.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 1) - 1))
-    cma.add_argument("--limit", type=int, help="only the first N open cases (smoke test)")
-    cma.add_argument("--shard", type=_shard_arg, metavar="I/N",
-                     help="only part I of N contiguous parts of the cases")
-    cma.set_defaults(func=cmd_cma)
+    for name, section, text in (
+            ("getoptis", "getoptis_oracle", "GET-OPTIS oracle of every year and budget"),
+            ("cma", "cma_oracle", "CMA-ES oracle of every year, budget and action space")):
+        oracle = commands.add_parser(name, help=text)
+        oracle.add_argument("action", choices=["oracle"])
+        oracle.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 1) - 1))
+        oracle.add_argument("--limit", type=int, help="only the first N open cases (smoke test)")
+        oracle.add_argument("--shard", type=_shard_arg, metavar="I/N",
+                            help="only part I of N contiguous parts of the cases")
+        oracle.set_defaults(func=cmd_oracle, section=section)
 
     args = parser.parse_args()
     args.func(args)

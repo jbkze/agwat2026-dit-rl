@@ -11,7 +11,8 @@ the search has no gradient to follow.
 The budget is an upper limit, enforced while decoding: if the depths add up to more than the
 budget, all of them are scaled down by the same factor, so every evaluated schedule is feasible.
 
-One call of `optimize` is one restart. The plan starts several restarts per case (numbers of
+One call of `optimize` is one restart, one job of an experiment of kind oracle (plan section
+`oracle`, run by `ditrl.tasks.run_oracle`). The plan starts several restarts per case (numbers of
 events x seeds); the analysis keeps the best one and counts the case as converged only if the two
 best restarts agree.
 """
@@ -27,9 +28,8 @@ from pymoo.core.problem import ElementwiseProblem
 from pymoo.core.termination import Termination
 from pymoo.optimize import minimize
 
-from ditrl.sites import Site
-
 from ditrl.crop.fork import simulate_schedule
+from ditrl.sites import Site
 
 # Event days are rounded to whole days, so their upper bound stays just below the window end.
 DAY_MARGIN = 1e-3
@@ -48,6 +48,7 @@ def decode(x: np.ndarray, n_events: int, window: int, budget: float) -> np.ndarr
 
 
 def upper_bounds(n_events: int, window: int, max_event_mm: float) -> np.ndarray:
+    """Upper bounds of the variables: the last day of the window, the largest event."""
     return np.concatenate([np.full(n_events, window - DAY_MARGIN), np.full(n_events, max_event_mm)])
 
 
@@ -125,6 +126,8 @@ def seeded_start(pop_size: int, n_events: int, window: int, max_event_mm: float,
 
 @dataclass
 class OracleResult:
+    """One restart: the best schedule, its yields and how the search went."""
+
     objective: float           # yield (one year) or yield quantile (several years), t/ha
     yields: list[float]        # yield per year of the best schedule
     schedule: list[float]      # daily depths in mm
