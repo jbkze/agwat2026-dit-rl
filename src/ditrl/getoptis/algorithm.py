@@ -462,7 +462,7 @@ def _yields(model: YieldModel, rows: np.ndarray) -> np.ndarray:
 def _run_many_compiled(model: YieldModel, settings: Sequence[Settings],
                        rngs: Sequence[MatlabRandom]) -> list[Result]:
     """run_many with the compiled operators: the same generations, draws and model calls."""
-    from ditrl.getoptis.algorithm import compiled as gc
+    from ditrl.getoptis import compiled as gc
     pars = [gc.params(st) for st in settings]
     gens = [rng.gen for rng in rngs]
     count = len(settings)
