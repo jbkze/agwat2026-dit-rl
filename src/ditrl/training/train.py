@@ -15,11 +15,11 @@ import torch
 from numba import types
 from numba.typed import Dict
 
-from ditrl.training.batch_env import CONSTRAINTS, BatchEnv
-from ditrl.training.kernels.fused import FusedAgents, advantages as fused_advantages
-from ditrl.training.ppo import Agents, PPOConfig, to_tensor
-from ditrl.training.rollout import EVALUATE, MASKED, collect
 from ditrl.crop.season import StartStates
+from ditrl.training.batch_env import BatchEnv
+from ditrl.training.kernels.fused import advantages
+from ditrl.training.ppo import Agents, PPOConfig
+from ditrl.training.rollout import EVALUATE, MASKED, collect
 
 
 @dataclass
@@ -83,9 +83,7 @@ def _env(starts, group: Group, jobs: list[AgentJob], per_agent: int, years_of, *
 def _random_actions(env: BatchEnv, rng: np.random.Generator):
     if env.depths is None:
         return rng.uniform(-1.0, 1.0, size=(env.n, 1)).astype(np.float32)
-    masks = env.action_masks()
-    masked = env.constraint == CONSTRAINTS["mask"]
-    allowed = np.where(masked[:, None], masks, True)
+    allowed = env.policy_masks()
     # a uniform choice among the allowed depths of each season
     u = rng.random(allowed.shape) * allowed
     return u.argmax(1)
@@ -139,13 +137,9 @@ def _evaluate(env: BatchEnv, agents, lengths, per, years, budgets) -> list[list[
     obs = env.reset(years=years, budgets=budgets)
     results = [dict() for _ in range(env.n)]
     while not env.finished.all():
-        masks = None
-        if env.depths is not None:   # only the "mask" constraint masks the policy
-            masked = env.constraint == CONSTRAINTS["mask"]
-            allowed = np.where(masked[:, None], env.action_masks(), True)
-            masks = torch.as_tensor(allowed).view(n_agents, per, -1)
-        actions, _, _ = agents.act(to_tensor(obs).view(n_agents, per, -1), masks, deterministic=True)
-        actions = actions.view(env.n, -1).numpy() if agents.continuous else actions.view(-1).numpy()
+        masks = None if env.depths is None else env.policy_masks().reshape(n_agents, per, -1)
+        actions, _, _ = agents.act(obs.reshape(n_agents, per, -1), masks, deterministic=True)
+        actions = actions.reshape(env.n, -1) if agents.continuous else actions.reshape(-1)
         obs, _, _, ended = env.step(actions)
         for k, b in enumerate(ended["index"]):
             results[b] = {"year": int(ended["year"][k]), "budget_mm": float(budgets[b]),
@@ -165,7 +159,6 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
     if cfg.n_steps % E or rule["block_steps"] % E or group.eval_every % E:
         raise ValueError("n_steps, block_steps and eval_every must be multiples of envs_per_agent")
     T = cfg.n_steps // E
-    torch.manual_seed(seed)
     generator = torch.Generator().manual_seed(seed)
 
     t0 = time.perf_counter()
@@ -173,7 +166,7 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
     env = _env(starts, group, jobs, E, lambda j: j.train_years, scale=scales, seed=seed)
     continuous = group.depths is None
     n_actions = 1 if continuous else len(group.depths)
-    agents = FusedAgents(env.width, n_actions, continuous, cfg, [j.seed for j in jobs])
+    agents = Agents(env.width, n_actions, continuous, cfg, [j.seed for j in jobs])
     if keep is not None:
         keep["agents"] = agents
     out = [Outcome(scale=s) for s in scales]
@@ -192,15 +185,14 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
     n_events = np.zeros(1, np.int64)
     rule_args = (int(rule["block_steps"]), float(rule["tolerance"]), int(rule["patience"]),
                  int(rule["min_steps"]))
-    n_act = n_actions
     bufs = {"obs": np.zeros((T, A, E, env.width), np.float32),
             "actions_d": np.zeros((T, A, E), np.int64),
-            "actions_c": np.zeros((T, A, E, n_act), np.float32),
+            "actions_c": np.zeros((T, A, E, n_actions), np.float32),
             "log_probs": np.zeros((T, A, E), np.float32), "values": np.zeros((T, A, E), np.float32),
             "rewards": np.zeros((T, A, E), np.float32), "dones": np.zeros((T, A, E), np.float32),
-            "masks": np.zeros((T, A, E, n_act), np.bool_)}
+            "masks": np.zeros((T, A, E, n_actions), np.bool_)}
     depths = np.zeros(0) if continuous else env.depths
-    act_out = np.zeros((T * A if E == 1 else 1, n_act), np.float32)
+    act_out = np.zeros((T * A if E == 1 else 1, n_actions), np.float32)
     act_lse = np.zeros(act_out.shape[0], np.float32)
     act_value = np.zeros(act_out.shape[0], np.float32)
     act_count = np.zeros(4, np.int64)   # outputs kept, the tree restart they belong to, hits, calls
@@ -208,8 +200,6 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
     obs = env.reset()
     log(f"group of {A} agents x {E} environments: setup {time.perf_counter() - t0:.1f} s")
     t_rollout = t_update = t_eval = 0.0
-    keep_counts = keep if keep is not None else {}
-    keep_counts["act_count"] = act_count
     seen_events = 0
     while active.any() and steps < rule["max_steps"]:
         t = 0
@@ -252,23 +242,15 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
         if not active.any():
             break
         tu = time.perf_counter()
-        last = agents.value(to_tensor(obs).view(A, E, -1))
-        rollout = {"obs": torch.from_numpy(bufs["obs"]),
-                   "actions": torch.from_numpy(bufs["actions_c" if continuous else "actions_d"]),
-                   "log_probs": torch.from_numpy(bufs["log_probs"])}   # [T, A, E, ...]
-        if not continuous:
-            rollout["masks"] = torch.from_numpy(bufs["masks"])
-        # advantages and returns, agent-major [A, T * E] as the update takes the samples
+        last = agents.value(obs.reshape(A, E, -1))
+        # the samples agent-major [A, T * E, ...], as the update takes them
         adv, ret = np.empty((A, T * E), np.float32), np.empty((A, T * E), np.float32)
-        fused_advantages(bufs["rewards"], bufs["values"], bufs["dones"], last.numpy(),
-                         np.float32(cfg.gamma), np.float32(cfg.gamma * cfg.gae_lambda), adv, ret)
-        flat = lambda x: x.transpose(0, 1).reshape(A, T * E, *x.shape[3:])   # noqa: E731
-        data = {"obs": flat(rollout["obs"]), "actions": flat(rollout["actions"]),
-                "log_probs": flat(rollout["log_probs"]), "advantages": torch.from_numpy(adv),
-                "returns": torch.from_numpy(ret)}
-        if "masks" in rollout:
-            data["masks"] = flat(rollout["masks"])
-        agents.update(data, torch.as_tensor(active), generator)
+        advantages(bufs["rewards"], bufs["values"], bufs["dones"], last, np.float32(cfg.gamma),
+                   np.float32(cfg.gamma * cfg.gae_lambda), adv, ret)
+        flat = lambda x: x.swapaxes(0, 1).reshape(A, T * E, *x.shape[3:])   # noqa: E731
+        agents.update(flat(bufs["obs"]), flat(bufs["actions_c" if continuous else "actions_d"]),
+                      flat(bufs["log_probs"]), adv, ret,
+                      None if continuous else flat(bufs["masks"]), active, generator)
         t_update += time.perf_counter() - tu
         if steps % (10 * cfg.n_steps) == 0:
             log(f"  {steps:8d} steps per agent, {active.sum()} of {A} still training, "

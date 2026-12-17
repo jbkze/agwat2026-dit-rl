@@ -243,6 +243,11 @@ class BatchEnv:
         """True for every depth that fits into the remaining budget (n x actions)."""
         return self.depths[None, :] <= (self.remaining + BUDGET_TOLERANCE_MM)[:, None]
 
+    def policy_masks(self) -> np.ndarray:
+        """The masks the policy samples with: `action_masks` for the seasons with the "mask"
+        constraint, every depth for the others (n x actions)."""
+        return np.where((self.constraint == MASK)[:, None], self.action_masks(), True)
+
     def _observe(self) -> None:
         b = self.batch
         _observe(self.codes, b.state, b.water_flux[:, 0], b.weather, b.day_of_month, b.month,

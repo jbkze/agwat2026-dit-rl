@@ -1,8 +1,23 @@
 """PPO for many agents at once.
 
-Every agent has its own policy and value network, its own optimizer state and its own data, so the agents learn independently, exactly as if each were trained alone. Their networks are stored stacked along a first axis, so one matrix product serves all of them, and the Python overhead of a step is paid once for the whole group instead of once per agent.
+Every agent has its own policy and value network, its own optimizer state and its own data, so the
+agents learn independently, exactly as if each were trained alone. The parameters of all agents
+live in flat float32 arrays, one row per agent (`Layout` gives the offset of every weight and
+bias), which the compiled kernels of ditrl.training.kernels.fused read and update, so the Python
+overhead of a step is paid once for the whole group instead of once per agent.
 
-The algorithm follows stable-baselines3's PPO (and sb3-contrib's MaskablePPO for masked actions) with its defaults: separate policy and value networks with tanh, orthogonal initialization (gain sqrt(2) for hidden layers, 0.01 for the policy head, 1 for the value head), Adam with eps 1e-5, generalized advantage estimation, the clipped surrogate objective, advantages normalized per minibatch, value loss without clipping, the gradient norm of each agent clipped separately. Masked actions get the logit -1e8, as in sb3-contrib. A continuous action is Gaussian with a learned, state-independent log standard deviation that starts at 0, and is clipped to [-1, 1] only when it is executed.
+The algorithm follows stable-baselines3's PPO (and sb3-contrib's MaskablePPO for masked actions)
+with its defaults: separate policy and value networks with tanh, orthogonal initialization (gain
+sqrt(2) for hidden layers, 0.01 for the policy head, 1 for the value head), Adam with eps 1e-5,
+generalized advantage estimation, the clipped surrogate objective, advantages normalized per
+minibatch, value loss without clipping, the gradient norm of each agent clipped separately. Masked
+actions get the logit -1e8, as in sb3-contrib. A continuous action is Gaussian with a learned,
+state-independent log standard deviation that starts at 0, and is clipped to [-1, 1] only when it
+is executed. The entropy bonus is not implemented: every method of the plan uses ent_coef 0, and a
+group with another value is refused.
+
+torch draws the initial weights, computes the values that bootstrap a rollout and seeds the sample
+order of every update, as it did when the whole trainer ran in torch.
 """
 
 from __future__ import annotations
@@ -13,7 +28,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-MASKED_LOGIT = -1e8   # sb3-contrib's value for impossible actions
+from ditrl.training.kernels import fused, gpu
+
 ADAM_EPS = 1e-5       # stable-baselines3's default for PPO
 
 
@@ -33,6 +49,28 @@ class PPOConfig:
     net_arch: tuple = (64, 64)
 
 
+class Layout:
+    """Offsets of the weights W[in, out] and biases b[out] of an MLP in a flat parameter row."""
+
+    def __init__(self, sizes: list[int]):
+        self.sizes = np.array(sizes, np.int64)
+        offsets, at = [], 0
+        for i in range(len(sizes) - 1):
+            offsets.append((at, at + sizes[i] * sizes[i + 1]))   # W, then b
+            at += sizes[i] * sizes[i + 1] + sizes[i + 1]
+        self.offsets = np.array(offsets, np.int64)
+        self.size = at
+
+    def weight(self, flat: np.ndarray, layer: int) -> np.ndarray:
+        """View of W[layer] for every agent: [A, in, out]."""
+        w0, b0 = self.offsets[layer]
+        return flat[:, w0:b0].reshape(flat.shape[0], self.sizes[layer], self.sizes[layer + 1])
+
+    def bias(self, flat: np.ndarray, layer: int) -> np.ndarray:
+        _, b0 = self.offsets[layer]
+        return flat[:, b0:b0 + self.sizes[layer + 1]]
+
+
 def _orthogonal(rows: int, cols: int, gain: float, generator: torch.Generator) -> torch.Tensor:
     """torch.nn.init.orthogonal_ for a weight of shape (rows, cols), with a given generator."""
     flat = torch.randn(max(rows, cols), min(rows, cols), generator=generator, dtype=torch.float32)
@@ -43,155 +81,121 @@ def _orthogonal(rows: int, cols: int, gain: float, generator: torch.Generator) -
     return gain * q[:rows, :cols]
 
 
-class Stack:
-    """Weights and biases of one network for every agent: a list of (W[A, in, out], b[A, out])."""
-
-    def __init__(self, sizes: list[int], gains: list[float], seeds: list[int]):
-        self.layers = []
-        for i in range(len(sizes) - 1):
-            w = torch.stack([_orthogonal(sizes[i + 1], sizes[i], gains[i],
-                                         torch.Generator().manual_seed(int(s) * 1000 + i)).T
-                             for s in seeds]).contiguous()
-            b = torch.zeros(len(seeds), sizes[i + 1])
-            self.layers.append((w.requires_grad_(), b.requires_grad_()))
-
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        """x[A, N, in] -> out[A, N, out], tanh between hidden layers, none after the last."""
-        last = len(self.layers) - 1
-        for i, (w, b) in enumerate(self.layers):
-            x = torch.baddbmm(b.unsqueeze(1), x, w)
-            if i < last:
-                x = torch.tanh(x)
-        return x
-
-    def parameters(self) -> list[torch.Tensor]:
-        return [p for layer in self.layers for p in layer]
+def _initialize(flat: np.ndarray, layout: Layout, gains: list[float], seeds: list[int]) -> None:
+    """Orthogonal weights for every agent (layer i of the agent with seed s draws from a generator
+    seeded s * 1000 + i); the biases stay 0."""
+    sizes = [int(s) for s in layout.sizes]
+    for i in range(len(sizes) - 1):
+        w = torch.stack([_orthogonal(sizes[i + 1], sizes[i], gains[i],
+                                     torch.Generator().manual_seed(int(s) * 1000 + i)).T
+                         for s in seeds])
+        layout.weight(flat, i)[:] = w.numpy()
 
 
 class Agents:
-    """The policy and value networks of A agents and their optimizer."""
+    """The policy and value networks of A agents and their Adam state."""
 
     def __init__(self, n_obs: int, n_actions: int, continuous: bool, cfg: PPOConfig,
                  seeds: list[int]):
-        self.cfg = cfg
-        self.continuous = continuous
-        self.n_agents = len(seeds)
+        if cfg.ent_coef != 0.0:
+            raise ValueError("the compiled update has no entropy bonus (ent_coef must be 0)")
+        self.cfg, self.continuous, self.n_agents = cfg, continuous, len(seeds)
         hidden = list(cfg.net_arch)
         root2 = math.sqrt(2)
-        self.pi = Stack([n_obs, *hidden, n_actions], [root2] * len(hidden) + [0.01],
-                        [s * 2 for s in seeds])
-        self.vf = Stack([n_obs, *hidden, 1], [root2] * len(hidden) + [1.0],
-                        [s * 2 + 1 for s in seeds])
-        self.log_std = torch.zeros(self.n_agents, n_actions, requires_grad=True)
-        self.params = self.pi.parameters() + self.vf.parameters()
-        if continuous:
-            self.params.append(self.log_std)
-        self.m = [torch.zeros_like(p) for p in self.params]
-        self.v = [torch.zeros_like(p) for p in self.params]
-        self.steps = torch.zeros(self.n_agents)
+        self.pi_layout = Layout([n_obs, *hidden, n_actions])
+        self.vf_layout = Layout([n_obs, *hidden, 1])
+        self.pi_flat = np.zeros((self.n_agents, self.pi_layout.size), np.float32)
+        self.vf_flat = np.zeros((self.n_agents, self.vf_layout.size), np.float32)
+        _initialize(self.pi_flat, self.pi_layout, [root2] * len(hidden) + [0.01],
+                    [s * 2 for s in seeds])
+        _initialize(self.vf_flat, self.vf_layout, [root2] * len(hidden) + [1.0],
+                    [s * 2 + 1 for s in seeds])
+        self.log_std = np.zeros((self.n_agents, n_actions), np.float32)
+        self.m_pi, self.v_pi = np.zeros_like(self.pi_flat), np.zeros_like(self.pi_flat)
+        self.m_vf, self.v_vf = np.zeros_like(self.vf_flat), np.zeros_like(self.vf_flat)
+        self.m_ls, self.v_ls = np.zeros_like(self.log_std), np.zeros_like(self.log_std)
+        self.adam_steps = np.zeros(self.n_agents, np.int64)
+        self.rng = np.random.default_rng(int(seeds[0]) + 12345)
+        # torch views of the value network's parameters, for `value`
+        self._vf_layers = [(torch.from_numpy(self.vf_layout.weight(self.vf_flat, i)),
+                            torch.from_numpy(self.vf_layout.bias(self.vf_flat, i)))
+                           for i in range(len(hidden) + 1)]
 
-    # --- policy ----------------------------------------------------------------------------------
-    def distribution(self, obs: torch.Tensor, masks: torch.Tensor | None):
-        out = self.pi(obs)
+    def act(self, obs: np.ndarray, masks: np.ndarray | None, deterministic: bool = False):
+        """Actions, their log-probabilities and the values for obs[A, N, n_obs], with masks[A, N,
+        actions] or None (fused.act). The random numbers come from this group's generator and are
+        drawn even for deterministic actions."""
+        o = np.ascontiguousarray(obs, np.float32)
+        n_agents, n = o.shape[0], o.shape[1]
+        n_act = int(self.pi_layout.sizes[-1])
+        has_masks = masks is not None
+        m = masks if has_masks else np.zeros((n_agents, 1, 1), np.bool_)
+        uniforms = self.rng.random((n_agents, n), dtype=np.float32)
+        normals = (self.rng.standard_normal((n_agents, n, n_act), dtype=np.float32)
+                   if self.continuous else np.zeros((n_agents, 1, 1), np.float32))
+        actions_d = np.zeros((n_agents, n), np.int64)
+        actions_c = np.zeros((n_agents, n, n_act), np.float32)
+        log_probs = np.zeros((n_agents, n), np.float32)
+        values = np.zeros((n_agents, n), np.float32)
+        fused.act(self.pi_flat, self.vf_flat, self.log_std, self.pi_layout.sizes,
+                  self.pi_layout.offsets, self.vf_layout.sizes, self.vf_layout.offsets, o, m,
+                  has_masks, self.continuous, deterministic, uniforms, normals, actions_d,
+                  actions_c, log_probs, values)
+        return (actions_c if self.continuous else actions_d), log_probs, values
+
+    def value(self, obs: np.ndarray) -> np.ndarray:
+        """Values of obs[A, N, n_obs], computed by torch."""
+        x = torch.from_numpy(np.ascontiguousarray(obs, np.float32))
+        last = len(self._vf_layers) - 1
+        for i, (w, b) in enumerate(self._vf_layers):
+            x = torch.baddbmm(b.unsqueeze(1), x, w)
+            if i < last:
+                x = torch.tanh(x)
+        return x.squeeze(-1).numpy()
+
+    def update(self, obs, actions, log_probs, advantages, returns, masks, active,
+               generator: torch.Generator) -> None:
+        """n_epochs passes of minibatch updates over the samples [A, N, ...] of every agent
+        (masks None for an action without masks); agents that are not `active` keep their
+        parameters and Adam state. The sample order of every epoch comes from `generator`."""
+        cfg = self.cfg
+        n_agents, n = obs.shape[0], obs.shape[1]
+        seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator))
+        keys = np.random.default_rng(seed).random((n_agents, cfg.n_epochs, n))
+        orders = np.empty(keys.shape, np.int64)
+        for a, epoch in np.argwhere(fused.sample_orders(keys, orders)):   # equal keys: numpy's
+            orders[a, epoch] = np.argsort(keys[a, epoch])
         if self.continuous:
-            std = torch.exp(self.log_std).unsqueeze(1).expand_as(out)
-            return torch.distributions.Normal(out, std)
-        if masks is not None:
-            out = torch.where(masks, out, torch.tensor(MASKED_LOGIT))
-        return torch.distributions.Categorical(logits=out)
-
-    def log_prob(self, dist, actions: torch.Tensor) -> torch.Tensor:
-        if self.continuous:
-            return dist.log_prob(actions).sum(-1)
-        return dist.log_prob(actions)
-
-    def entropy(self, dist) -> torch.Tensor:
-        return dist.entropy().sum(-1) if self.continuous else dist.entropy()
-
-    @torch.no_grad()
-    def act(self, obs: torch.Tensor, masks: torch.Tensor | None, deterministic: bool = False):
-        """Actions, their log-probabilities and the values for obs[A, N, n_obs]."""
-        dist = self.distribution(obs, masks)
-        if deterministic:
-            actions = dist.mean if self.continuous else dist.probs.argmax(-1)
+            actions_c = np.ascontiguousarray(actions, np.float32)
+            actions_d = np.zeros((n_agents, 1), np.int64)
         else:
-            actions = dist.sample()
-        return actions, self.log_prob(dist, actions), self.vf(obs).squeeze(-1)
+            actions_d = np.ascontiguousarray(actions, np.int64)
+            actions_c = np.zeros((n_agents, 1, 1), np.float32)
+        has_masks = masks is not None
+        masks = (np.ascontiguousarray(masks, np.bool_) if has_masks
+                 else np.zeros((n_agents, 1, 1), np.bool_))
+        obs, old_logp, adv, ret = (np.ascontiguousarray(x, np.float32)
+                                   for x in (obs, log_probs, advantages, returns))
+        active = np.ascontiguousarray(active, np.bool_)
+        device = self._gpu(n)
+        if device is not None and gpu.try_update(device, self, obs, actions_d, actions_c,
+                                                 old_logp, adv, ret, masks, has_masks, orders,
+                                                 active):
+            return
+        fused.update(self.pi_flat, self.vf_flat, self.log_std, self.pi_layout.sizes,
+                     self.pi_layout.offsets, self.vf_layout.sizes, self.vf_layout.offsets,
+                     self.m_pi, self.v_pi, self.m_vf, self.v_vf, self.m_ls, self.v_ls,
+                     self.adam_steps, obs, actions_d, actions_c, old_logp, adv, ret, masks,
+                     has_masks, self.continuous, orders, cfg.batch_size, cfg.clip_range,
+                     cfg.vf_coef, cfg.max_grad_norm, cfg.learning_rate, ADAM_EPS, active)
 
-    @torch.no_grad()
-    def value(self, obs: torch.Tensor) -> torch.Tensor:
-        return self.vf(obs).squeeze(-1)
-
-    # --- update ----------------------------------------------------------------------------------
-    def update(self, rollout: dict, active: torch.Tensor, generator: torch.Generator) -> dict:
-        """n_epochs passes of minibatch updates over each agent's rollout; agents that are not
-        `active` keep their parameters and optimizer state unchanged."""
+    def _gpu(self, n: int):
+        """ditrl.training.kernels.gpu's update where it gives the bits of fused.update: a GPU, the
+        C library's tanh, exp and log rebuilt (fused.FASTMATH), and the shapes its kernels are
+        written for."""
         cfg = self.cfg
-        n = rollout["obs"].shape[1]
-        agent = torch.arange(self.n_agents).unsqueeze(1)
-        stats = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "updates": 0}
-        for _ in range(cfg.n_epochs):
-            order = torch.argsort(torch.rand(self.n_agents, n, generator=generator), dim=1)
-            for start in range(0, n, cfg.batch_size):
-                idx = order[:, start:start + cfg.batch_size]
-                mb = {k: v[agent, idx] for k, v in rollout.items()}
-                dist = self.distribution(mb["obs"], mb.get("masks"))
-                logp = self.log_prob(dist, mb["actions"])
-                values = self.vf(mb["obs"]).squeeze(-1)
-                adv = mb["advantages"]
-                if adv.shape[1] > 1:
-                    adv = (adv - adv.mean(1, keepdim=True)) / (adv.std(1, keepdim=True) + 1e-8)
-                ratio = torch.exp(logp - mb["log_probs"])
-                surrogate = torch.min(adv * ratio,
-                                      adv * torch.clamp(ratio, 1 - cfg.clip_range, 1 + cfg.clip_range))
-                policy_loss = -surrogate.mean(1)
-                value_loss = ((mb["returns"] - values) ** 2).mean(1)
-                entropy = self.entropy(dist).mean(1)
-                loss = policy_loss - cfg.ent_coef * entropy + cfg.vf_coef * value_loss
-                grads = torch.autograd.grad(loss.sum(), self.params)
-                self._adam(grads, active)
-                stats["policy_loss"] += float(policy_loss[active].mean()) if active.any() else 0.0
-                stats["value_loss"] += float(value_loss[active].mean()) if active.any() else 0.0
-                stats["entropy"] += float(entropy[active].mean()) if active.any() else 0.0
-                stats["updates"] += 1
-        return stats
-
-    @torch.no_grad()
-    def _adam(self, grads, active: torch.Tensor) -> None:
-        """Adam step per agent after clipping each agent's gradient norm, as
-        torch.nn.utils.clip_grad_norm_ does for a single agent."""
-        cfg = self.cfg
-        sq = sum((g.reshape(self.n_agents, -1) ** 2).sum(1) for g in grads)
-        coef = torch.clamp(cfg.max_grad_norm / (torch.sqrt(sq) + 1e-6), max=1.0)
-        self.steps += active.float()
-        b1, b2 = 0.9, 0.999
-        bias1 = 1 - b1 ** self.steps.clamp(min=1)
-        bias2 = 1 - b2 ** self.steps.clamp(min=1)
-        for p, g, m, v in zip(self.params, grads, self.m, self.v):
-            shape = (self.n_agents,) + (1,) * (p.dim() - 1)
-            on = active.reshape(shape)
-            g = g * coef.reshape(shape)
-            m.copy_(torch.where(on, b1 * m + (1 - b1) * g, m))
-            v.copy_(torch.where(on, b2 * v + (1 - b2) * g * g, v))
-            step = cfg.learning_rate * m / bias1.reshape(shape) / (
-                torch.sqrt(v / bias2.reshape(shape)) + ADAM_EPS)
-            p.sub_(torch.where(on, step, torch.zeros_like(step)))
-
-
-def advantages(rewards, values, dones, last_values, gamma: float, lam: float):
-    """Generalized advantage estimation over a rollout [T, A, E] (stable-baselines3's form: a
-    done step does not bootstrap from the next value)."""
-    T = rewards.shape[0]
-    adv = torch.zeros_like(rewards)
-    last = torch.zeros_like(last_values)
-    for t in reversed(range(T)):
-        next_values = last_values if t == T - 1 else values[t + 1]
-        keep = 1.0 - dones[t]
-        delta = rewards[t] + gamma * next_values * keep - values[t]
-        last = delta + gamma * lam * keep * last
-        adv[t] = last
-    return adv, adv + values
-
-
-def to_tensor(x: np.ndarray, dtype=torch.float32) -> torch.Tensor:
-    return torch.as_tensor(np.ascontiguousarray(x), dtype=dtype)
+        if not (fused.FASTMATH and tuple(cfg.net_arch) == (gpu.HIDDEN, gpu.HIDDEN)
+                and cfg.batch_size == gpu.BS and n % gpu.BS == 0
+                and self.pi_layout.sizes[0] <= gpu.HIDDEN and self.pi_layout.sizes[-1] <= 16):
+            return None
+        return gpu.gpu_update()
