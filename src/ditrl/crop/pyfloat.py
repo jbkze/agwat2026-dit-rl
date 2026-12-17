@@ -9,14 +9,13 @@ differs from x * x in 234 cases. np.exp and x ** 3.0 matched in every case.
 import ctypes
 import ctypes.util
 import math
-import sys
 
 import llvmlite.binding as llvm
 from numba import njit, types
 
 # The C library's pow, under a name the compiler does not recognize as the builtin pow, so that it
 # cannot replace pow(x, 2.0) by x * x. CPython calls the same function for x ** y.
-_LIBM = ctypes.CDLL("ucrtbase" if sys.platform == "win32" else ctypes.util.find_library("m"))
+_LIBM = ctypes.CDLL(ctypes.util.find_library("m"))
 _POW_SYMBOL = "ditrl_c_pow"
 llvm.add_symbol(_POW_SYMBOL, ctypes.cast(_LIBM.pow, ctypes.c_void_p).value)
 c_pow = types.ExternalFunction(_POW_SYMBOL, types.float64(types.float64, types.float64))

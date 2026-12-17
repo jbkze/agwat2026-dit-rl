@@ -82,14 +82,10 @@ def _single_thread() -> None:
 
 
 def _keep_awake() -> None:
-    """Stop a laptop from going to sleep during a run (a laptop run stalled for two hours on
-    2026-09-24). On macOS `caffeinate` holds the assertion until this process ends. Closing the
-    lid still suspends."""
-    if sys.platform == "win32":
-        import ctypes
-        continuous, system_required = 0x80000000, 0x00000001
-        ctypes.windll.kernel32.SetThreadExecutionState(continuous | system_required)
-    elif sys.platform == "darwin":
+    """Stop a Mac from going to sleep during a run (a laptop run stalled for two hours on
+    2026-09-24): `caffeinate` holds the assertion until this process ends. Closing the lid still
+    suspends."""
+    if sys.platform == "darwin":
         subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
 
 

@@ -12,6 +12,7 @@
     ditrl batch   regress record | compare     reference trainings of the batched trainer
     ditrl getoptis oracle [--workers N]        GET-OPTIS oracle of every year and budget
     ditrl cma     oracle [--workers N]         CMA-ES oracle of every year, budget, action space
+    ditrl selftest                             does this machine run everything (macOS, Linux)
 
 A selection is any mix of stages ("stage1") and experiment names from config/plan.yaml.
 `--runs` sets the folder of the raw job results (default runs/); the runs of several machines
@@ -126,6 +127,11 @@ def cmd_oracle(args) -> None:
     raise SystemExit(0 if left == 0 or args.limit else 3)
 
 
+def cmd_selftest(args) -> None:
+    from ditrl.selftest import selftest
+    raise SystemExit(0 if selftest(Plan.load(args.plan)) else 1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ditrl", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -183,6 +189,9 @@ def main() -> None:
         oracle.add_argument("--shard", type=_shard_arg, metavar="I/N",
                             help="only part I of N contiguous parts of the cases")
         oracle.set_defaults(func=cmd_oracle, section=section)
+
+    commands.add_parser("selftest", help="does this machine run everything (macOS, Linux)"
+                        ).set_defaults(func=cmd_selftest)
 
     args = parser.parse_args()
     args.func(args)
