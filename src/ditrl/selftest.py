@@ -4,7 +4,7 @@ It writes nothing into the repository and needs no recorded references, so it ru
 machine or container:
 
     kernels    the tiled matrix products of the trainer against the same sums one element at a
-               time
+               time, and on macOS arm64 the vectorized tanh against the C library's tanhf
     crop       every reference season (plan section `golden`) through the AquaCrop fork and
                through the compiled daily step, compared number by number in memory
     batch      BatchEnv against IrrigationEnv on short seasons (as `ditrl batch check`)
@@ -39,10 +39,16 @@ def _machine() -> str:
 
 
 def _kernels(plan: Plan) -> bool:
-    from ditrl.training.kernels import blas
+    from ditrl.training.kernels import blas, tanh
     tried, bad = blas.check_tiles()
     print(f"kernels: {tried - bad} of {tried} tiled products identical to the sums one at a time")
-    return bad == 0
+    ok = bad == 0
+    if tanh.APPLE:
+        differ = tanh.check()
+        print(f"kernels: tanh {'identical to' if differ == 0 else 'DIFFERS FROM'} the C library's "
+              f"tanhf on 2^24 values ({differ} differ)")
+        ok = ok and differ == 0
+    return ok
 
 
 def _crop(plan: Plan) -> bool:

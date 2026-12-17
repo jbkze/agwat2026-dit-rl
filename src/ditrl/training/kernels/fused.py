@@ -8,8 +8,9 @@ whole update.
 
 Nothing is allocated per minibatch: every agent gets its workspaces once per update, and the layers
 write into slots of them. The matrix products are those of ditrl.training.kernels.blas, which sum in
-a fixed order without calling BLAS, and tanh, exp and log are numba's np.tanh, np.exp and np.log
-(the C library's float32 functions).
+a fixed order without calling BLAS. exp and log are numba's np.exp and np.log (the C library's float32
+functions), and tanh is ditrl.training.kernels.tanh, the C library's tanhf (on macOS arm64 a copy
+of it that runs on vector registers).
 
 The parameters of agent a are row a of the flat arrays pi and vf, laid out as ppo.Layout describes
 them (the sizes and offsets arguments). `ditrl batch regress compare` checks the bits of training as
@@ -24,15 +25,9 @@ import numpy as np
 from numba import njit, prange
 
 from ditrl.training.kernels.blas import dot, dot_nt, dot_tn, gemv_agents, view2d
+from ditrl.training.kernels.tanh import tanh_into
 
 LOG_2PI = math.log(2 * math.pi)
-
-
-@njit(cache=True)
-def tanh_into(src, dst):
-    """dst[i] = tanh(src[i]) (the C library's tanhf) for 1-D float32 arrays."""
-    for i in range(src.size):
-        dst[i] = np.tanh(src[i])
 
 
 @njit(cache=True)
