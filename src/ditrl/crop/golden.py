@@ -1,14 +1,13 @@
-"""Reference seasons of the crop model, and the check of compiled ports against them.
+"""Reference seasons of the crop model, and the check of the compiled daily step against them.
 
 `record` runs the seasons of the plan section `golden` with the pinned fork and stores the model
 state after every day, the daily output tables and the final statistics. `compare` runs the same
-seasons with compiled ports in place of the fork's functions and reports every value that is not
-identical. Equality is exact: a port counts as correct only if every number of every day matches.
+seasons through the compiled daily step and reports every value that is not identical. Equality is
+exact: the step counts as correct only if every number of every day matches.
 """
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import hashlib
 import importlib.metadata
@@ -122,35 +121,27 @@ def run_season_compiled(case: Case, pattern: dict, starts) -> dict[str, np.ndarr
     return season
 
 
-def run_cases(plan: Plan, ports: list[str] | None = None,
-              compiled_season: bool = False) -> tuple[list[Case], list[dict], float]:
-    """All reference seasons, with the fork's functions, with the compiled ports `ports`, or
-    through the compiled daily step. Returns the cases, their seasons and the seconds per season."""
+def run_cases(plan: Plan, compiled: bool) -> tuple[list[Case], list[dict], float]:
+    """All reference seasons, with the fork or through the compiled daily step. Returns the cases,
+    their seasons and the seconds per season."""
     patterns = plan.raw["golden"]["patterns"]
     chosen = cases(plan)
-    if ports:
-        from ditrl.crop.fork import use_compiled
-        context = use_compiled(ports)
-    else:
-        context = contextlib.nullcontext()
-    simulate = run_season_compiled if compiled_season else run_season
-    if compiled_season:
+    if compiled:
         from ditrl.crop.season import StartStates
-        make_starts = StartStates
+        make_starts, simulate = StartStates, run_season_compiled
     else:
-        make_starts = SeasonStarts
-    with context:
-        starts: dict = {}  # new starts per site: the start day also runs with the ports
+        make_starts, simulate = SeasonStarts, run_season
+    starts: dict = {}
 
-        def run(case: Case) -> dict[str, np.ndarray]:
-            if case.site.name not in starts:
-                starts[case.site.name] = make_starts(case.site)
-            return simulate(case, patterns[case.pattern], starts[case.site.name])
+    def run(case: Case) -> dict[str, np.ndarray]:
+        if case.site.name not in starts:
+            starts[case.site.name] = make_starts(case.site)
+        return simulate(case, patterns[case.pattern], starts[case.site.name])
 
-        run(chosen[0])  # warm-up: compiles the ports and builds the first template
-        t0 = time.perf_counter()
-        seasons = [run(case) for case in chosen]
-        seconds = (time.perf_counter() - t0) / len(chosen)
+    run(chosen[0])  # warm-up: compiles the step and builds the first start
+    t0 = time.perf_counter()
+    seasons = [run(case) for case in chosen]
+    seconds = (time.perf_counter() - t0) / len(chosen)
     return chosen, seasons, seconds
 
 
@@ -171,7 +162,7 @@ def record(plan: Plan) -> int:
     """Record the reference seasons with the fork. Returns how many of them differ from the
     digest that was there before (0 when there was none)."""
     cfg = plan.raw["golden"]
-    chosen, seasons, seconds = run_cases(plan)
+    chosen, seasons, seconds = run_cases(plan, compiled=False)
     fields = sorted({key for s in seasons for key in s})
     longest = max(len(s["state/dap"]) for s in seasons)
     arrays = {}
@@ -218,11 +209,11 @@ def load_reference(plan: Plan) -> tuple[dict[str, np.ndarray], Path]:
     return reference, path
 
 
-def compare(plan: Plan, ports: list[str], compiled_season: bool = False) -> bool:
-    """True if every season with the ports, or through the compiled daily step, equals the
-    reference in every number."""
+def compare(plan: Plan) -> bool:
+    """True if every season through the compiled daily step equals the reference in every
+    number."""
     reference, _ = load_reference(plan)
-    chosen, seasons, seconds = run_cases(plan, ports, compiled_season)
+    chosen, seasons, seconds = run_cases(plan, compiled=True)
     labels = list(reference["cases"])
     recorded = [k for k in reference if k == "final" or k.startswith(("state/", "output/"))]
     mismatched, shown = 0, 0
@@ -237,14 +228,15 @@ def compare(plan: Plan, ports: list[str], compiled_season: bool = False) -> bool
             elif not np.array_equal(ref, values, equal_nan=True):
                 bad = np.argwhere(~((ref == values) | (np.isnan(ref) & np.isnan(values))))[0]
                 where = f"day {bad[0]}" if key != "final" else f"column {FINAL_STATS[bad[0]]}"
-                diffs.append((key, f"{where}: {values[tuple(bad)]!r} instead of {ref[tuple(bad)]!r}"))
+                diffs.append((key, f"{where}: {values[tuple(bad)]!r} "
+                                   f"instead of {ref[tuple(bad)]!r}"))
         if diffs:
             mismatched += 1
             if shown < 10:
                 shown += 1
-                print(f"{_label(case)}: {len(diffs)} fields differ, first: {diffs[0][0]} {diffs[0][1]}")
+                print(f"{_label(case)}: {len(diffs)} fields differ, "
+                      f"first: {diffs[0][0]} {diffs[0][1]}")
     total = len(chosen)
-    what = "compiled daily step" if compiled_season else f"ports {', '.join(ports)}"
-    print(f"{what}: {total - mismatched} of {total} seasons identical, "
+    print(f"compiled daily step: {total - mismatched} of {total} seasons identical, "
           f"{seconds * 1000:.1f} ms per season")
     return mismatched == 0

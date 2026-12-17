@@ -27,6 +27,3 @@ def growing_degree_day(gdd_method, t_upp, t_base, temp_max, temp_min):
         t_mean = max(t_mean, t_base)
         gdd = t_mean - t_base
     return gdd
-
-
-call_from_fork = growing_degree_day  # same arguments and a float result, as in the fork

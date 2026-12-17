@@ -48,13 +48,3 @@ def biomass_accumulation(
         biomass = 0.0
         biomass_ns = 0.0
     return biomass, biomass_ns
-
-
-def call_from_fork(Crop, NewCond_DAP, NewCond_DelayedCDs, NewCond_HIref, NewCond_PctLagPhase,
-                   NewCond_B, NewCond_B_NS, Tr, TrPot, et0, growing_season):
-    """Drop-in replacement with the fork's arguments: unpacks the crop and calls the port."""
-    return biomass_accumulation(
-        Crop.HIstartCD, Crop.CropType, Crop.Determinant, Crop.YldFormCD, Crop.WP, Crop.WPy,
-        Crop.fCO2,
-        NewCond_DAP, NewCond_DelayedCDs, NewCond_HIref, NewCond_PctLagPhase, NewCond_B,
-        NewCond_B_NS, Tr, TrPot, et0, growing_season)

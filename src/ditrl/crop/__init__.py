@@ -2,7 +2,7 @@
 
     processes/   the daily processes, compiled ports of the fork's solver functions
     season.py    the compiled daily step over a batch of seasons (StartStates, SeasonBatch)
-    fork.py      everything that touches the AquaCrop-OSPy fork (setup, whole seasons, ports)
+    fork.py      everything that touches the AquaCrop-OSPy fork (setup, whole seasons)
     golden.py    reference seasons of the fork and the exact comparison against them
     speed.py     seasons per second, fork against compiled step
 

@@ -175,12 +175,3 @@ def infiltration(ksat, tau, th_s, th_fc, dz,
     infl = infl - runoff
     runoff_tot = runoff + runoff0
     return thnew, surface_storage, deep_perc, runoff_tot, infl, flux_out
-
-
-def call_from_fork(prof, surface_storage, th_fc_adj, th, infl, irr, app_eff, bunds, z_bund,
-                   flux_out, deep_perc0, runoff0, growing_season):
-    """Drop-in replacement with the fork's arguments: unpacks the profile and calls the port with
-    a new array for the new water contents."""
-    return infiltration(prof.Ksat, prof.tau, prof.th_s, prof.th_fc, prof.dz,
-                        surface_storage, th_fc_adj, th, infl, irr, app_eff, bunds, z_bund,
-                        flux_out, deep_perc0, runoff0, growing_season, np.empty(len(th)))

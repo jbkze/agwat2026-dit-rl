@@ -1,6 +1,10 @@
-"""Speed of the crop model: the fork, one season at a time, against the compiled daily step over batches of seasons (plan section `speed`).
+"""Speed of the crop model: the fork, one season at a time, against the compiled daily step over
+batches of seasons (plan section `speed`).
 
-Both get the same decisions, a random depth every few days as in the DRL environment, and the final yields and water use of the fork's seasons must equal those of the compiled step bit for bit. With `with_golden`, the reference seasons are recorded again on this machine and the ports and the compiled step are compared against them, so a different platform cannot pass unnoticed.
+Both get the same decisions, a random depth every few days as in the DRL environment, and the final
+yields and water use of the fork's seasons must equal those of the compiled step bit for bit. With
+`with_golden`, the reference seasons are recorded again on this machine and the compiled step is
+compared against them, so a different platform cannot pass unnoticed.
 """
 
 from __future__ import annotations
@@ -64,14 +68,12 @@ def _compiled(starts, years, decisions, interval) -> tuple[float, float, np.ndar
 
 def _golden(plan: Plan, out_dir: Path) -> dict:
     from ditrl.crop import golden
-    from ditrl.crop.fork import PORTS
     from ditrl.paths import REPO
     changed = golden.record(plan)
     out_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / plan.raw["golden"]["digest"], out_dir / "digest_here.csv")
     return {"reference_seasons_differing_from_git_digest": changed,
-            "ports_identical": golden.compare(plan, sorted(PORTS)),
-            "compiled_step_identical": golden.compare(plan, [], compiled_season=True)}
+            "compiled_step_identical": golden.compare(plan)}
 
 
 def run(plan: Plan, out_dir: Path, with_golden: bool = False) -> dict:

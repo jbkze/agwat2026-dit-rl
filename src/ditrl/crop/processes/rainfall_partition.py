@@ -127,14 +127,3 @@ def rainfall_partition(precipitation, th, day_submerged, sr_inhb, bunds, z_bund,
         infl = precipitation
 
     return runoff, infl, day_submerged
-
-
-def call_from_fork(precipitation, th, day_submerged, sr_inhb, bunds, z_bund, cn_adj_pct,
-                   soil_cn, adj_cn, z_cn, n_comp, prof):
-    """Drop-in replacement with the fork's arguments: computes the curve numbers and the weights,
-    unpacks the profile and calls the port."""
-    cn, cn_bot, cn_top = curve_number(float(soil_cn), float(cn_adj_pct))
-    return rainfall_partition(precipitation, th, day_submerged, sr_inhb, bunds, z_bund,
-                              cn, cn_bot, cn_top, adj_cn, z_cn, n_comp, prof.dzsum,
-                              compartment_weights(prof.dzsum, float(z_cn)), prof.th_wp,
-                              prof.th_fc)

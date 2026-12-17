@@ -159,12 +159,3 @@ def drainage(th_init, th_fc_adj, th_fc, th_s, tau, dz, dzsum, ksat, thnew, flux_
 
     deep_perc = drainsum
     return thnew, deep_perc, flux_out
-
-
-def call_from_fork(prof, th_init, th_fc_adj_init):
-    """Drop-in replacement with the fork's arguments: unpacks the profile and calls the port with
-    two new arrays for its results."""
-    n = len(th_init)
-    return drainage(th_init, th_fc_adj_init,
-                    prof.th_fc, prof.th_s, prof.tau, prof.dz, prof.dzsum, prof.Ksat,
-                    np.zeros(n), np.zeros(n))

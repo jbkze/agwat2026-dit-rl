@@ -11,7 +11,7 @@ from numba import b1, f8, i8, njit, types
 
 import ditrl.crop  # noqa: F401  (prepares the fork's import)
 from aquacrop.entities.soilProfile import SoilProfileNT, SoilProfileNT_spec
-from ditrl.crop.processes.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
+from ditrl.crop.processes.root_zone_water import STATIC, root_zone_dynamic
 
 # the fork's soil profile tuple as it arrives: contiguous arrays (the fork's own signature for it
 # allows any layout, which a contiguous argument does not match)
@@ -95,14 +95,3 @@ def irrigation(irr_method, smt, app_eff, max_irr, irr_interval, schedule, depth,
         irr = rest if rest > 0 else 0.0
     irr_cum = irr_cum + irr
     return depletion, taw_out, irr_cum, irr
-
-
-def call_from_fork(irr_method, smt, app_eff, max_irr, irr_interval, schedule, depth,
-                   max_irr_season, growth_stage, irr_cum, e_pot, t_pot, z_root, th, dap,
-                   time_step_counter, crop, prof, z_top, growing_season, rain, runoff):
-    """Drop-in replacement with the fork's arguments: passes the two crop parameters it needs."""
-    return irrigation(irr_method, smt, app_eff, max_irr, irr_interval, schedule, depth,
-                      max_irr_season, growth_stage, irr_cum, e_pot, t_pot, float(z_root), th, dap,
-                      time_step_counter, float(crop.Zmin), crop.Aer, prof, z_top, growing_season,
-                      rain, runoff, root_zone_static(prof, float(z_root), float(z_top),
-                                                     float(crop.Zmin), float(crop.Aer)))

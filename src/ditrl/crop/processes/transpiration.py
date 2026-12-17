@@ -10,11 +10,11 @@ bit for bit.
 
 import numpy as np
 from aquacrop.entities.soilProfile import SoilProfileNT, SoilProfileNT_spec
-from ditrl.crop.processes.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
+from ditrl.crop.processes.root_zone_water import STATIC, root_zone_dynamic
 from numba import b1, f8, i8, njit, types
 
 from ditrl.crop.pyfloat import c_pow, round_digits  # CPython's round and ** (see pyfloat)
-from ditrl.crop.processes.water_stress import stress_constants, water_stress_sto_lin
+from ditrl.crop.processes.water_stress import water_stress_sto_lin
 
 # The fork's soil profile as numba sees it: a named tuple of contiguous arrays.
 PROFILE_TUPLE = types.NamedTuple(
@@ -332,30 +332,3 @@ def transpiration(
     return (tr_act, tr_pot_ns, tr_pot0, irr_net,
             age_days_ns, age_days, day_submerged, surface_storage, aer_days,
             depletion, taw_state, irr_net_cum, cc, tr_ratio)
-
-
-def call_from_fork(Soil_Profile, Soil_nComp, Soil_zTop, Crop, IrrMngt_IrrMethod, IrrMngt_NetIrrSMT,
-                   InitCond, et0, CO2, growing_season, gdd):
-    """Drop-in replacement with the fork's arguments: unpacks the crop and the state, calls the
-    port, writes the state back and returns what the fork returns."""
-    c = InitCond
-    (tr_act, tr_pot_ns, tr_pot0, irr_net,
-     c.age_days_ns, c.age_days, c.day_submerged, c.surface_storage, c.aer_days,
-     c.depletion, c.taw, c.irr_net_cum, c.canopy_cover, c.tr_ratio) = transpiration(
-        Soil_Profile, Soil_nComp, Soil_zTop,
-        Crop.MaxCanopyCD, Crop.Kcb, Crop.fage, Crop.a_Tr, Crop.TrColdStress, Crop.GDD_up,
-        Crop.GDD_lo, Crop.LagAer,
-        Crop.Zmin, Crop.Aer, Crop.p_up, Crop.p_lo, Crop.ETadj, Crop.beta, Crop.fshape_w,
-        Crop.SxTop, Crop.SxBot,
-        *stress_constants(Crop.p_up, Crop.p_lo, Crop.fshape_w),
-        IrrMngt_IrrMethod, IrrMngt_NetIrrSMT,
-        c.dap, c.delayed_cds, c.age_days_ns, c.ccx_w_ns, c.canopy_cover_adj_ns, c.canopy_cover_ns,
-        c.age_days, c.ccx_w, c.canopy_cover_adj, c.canopy_cover,
-        c.surface_storage, c.day_submerged, c.aer_days_comp, c.z_root, c.th, c.t_early_sen,
-        c.aer_days, c.r_cor,
-        c.depletion, c.taw, c.irr_net_cum, c.cc_prev,
-        c.tr_ratio, et0, CO2.current_concentration, CO2.ref_concentration, growing_season, gdd,
-        root_zone_static(Soil_Profile, float(c.z_root), float(Soil_zTop), float(Crop.Zmin),
-                         float(Crop.Aer)))
-    c.t_pot = tr_pot0
-    return tr_act, tr_pot_ns, tr_pot0, c, irr_net

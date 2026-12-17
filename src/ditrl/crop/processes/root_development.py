@@ -20,7 +20,6 @@ from numba import b1, f8, i8, njit
 
 from ditrl.crop.processes.germination import first_at_least
 from ditrl.crop.pyfloat import c_pow, numpy_round, numpy_sum
-from ditrl.crop.processes.water_stress import stress_constants
 
 PROFILE = f8[:]  # one value per soil compartment
 LAYERS = i8[:]   # soil layer of each compartment, numbered from 1
@@ -231,25 +230,3 @@ def root_development(
     else:
         z_root = 0.0
     return z_root
-
-
-def call_from_fork(Crop, prof, NewCond_DAP, NewCond_Zroot, NewCond_DelayedCDs, NewCond_GDDcum,
-                   NewCond_DelayedGDDs, NewCond_TrRatio, NewCond_th, NewCond_CC, NewCond_CC_NS,
-                   NewCond_Germination, NewCond_rCor, NewCond_Tpot, NewCond_zGW, gdd,
-                   growing_season, water_table_presence):
-    """Drop-in replacement with the fork's arguments: computes the root_constants, unpacks the
-    crop and the profile and returns the depth as a float in the season and as the integer 0
-    outside it, as the fork does."""
-    (z_ini, t0, exponent, exp_fshape_ex, n_layer, layer_zmin, z_soil_zmin,
-     comp_zmin) = root_constants(Crop.Zmin, Crop.PctZmin, Crop.Emergence, Crop.fshape_r,
-                                 Crop.fshape_ex, prof.Layer, prof.dz)
-    z_root = root_development(
-        Crop.Zmin, Crop.CalendarType, z_ini, t0, Crop.MaxRooting, Crop.Zmax, exponent,
-        Crop.fshape_ex, exp_fshape_ex, Crop.p_up, Crop.fshape_w,
-        stress_constants(Crop.p_up, Crop.p_lo, Crop.fshape_w)[2],
-        prof.Layer, prof.dz, prof.dzsum, prof.Penetrability, prof.th_fc, prof.th_wp,
-        n_layer, layer_zmin, z_soil_zmin, comp_zmin,
-        NewCond_DAP, NewCond_Zroot, NewCond_DelayedCDs, NewCond_GDDcum, NewCond_DelayedGDDs,
-        NewCond_TrRatio, NewCond_th, NewCond_CC, NewCond_CC_NS, NewCond_Germination, NewCond_zGW,
-        gdd, growing_season, water_table_presence)
-    return z_root if growing_season else 0

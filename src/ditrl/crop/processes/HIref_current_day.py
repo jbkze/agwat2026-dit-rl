@@ -72,14 +72,3 @@ def HIref_current_day(
     else:
         hi_ref = 0.0
     return hi_ref, yield_form, pct_lag_phase
-
-
-def call_from_fork(NewCond_HIref, NewCond_HIfinal, NewCond_DAP, NewCond_DelayedCDs,
-                   NewCond_YieldForm, NewCond_PctLagPhase, NewCond_CC, NewCond_CCxW, Crop,
-                   growing_season):
-    """Drop-in replacement with the fork's arguments: unpacks the crop and calls the port."""
-    return HIref_current_day(
-        NewCond_HIref, NewCond_HIfinal, NewCond_DAP, NewCond_DelayedCDs, NewCond_YieldForm,
-        NewCond_PctLagPhase, NewCond_CC, NewCond_CCxW,
-        Crop.HIstartCD, Crop.CropType, Crop.HIini, Crop.HI0, Crop.HIGC, Crop.tLinSwitch,
-        Crop.dHILinear, Crop.YldFormCD, growing_season)

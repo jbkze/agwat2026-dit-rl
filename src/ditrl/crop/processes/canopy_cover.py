@@ -11,8 +11,8 @@ operation keeps the order of the fork, and powers go through the C library's pow
 
 import numpy as np
 from aquacrop.entities.soilProfile import SoilProfileNT, SoilProfileNT_spec
-from ditrl.crop.processes.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
-from ditrl.crop.processes.water_stress import stress_constants, water_stress
+from ditrl.crop.processes.root_zone_water import STATIC, root_zone_dynamic
+from ditrl.crop.processes.water_stress import water_stress
 from numba import b1, f8, i8, njit, types
 
 from ditrl.crop.pyfloat import c_pow  # CPython's ** (see pyfloat)
@@ -344,42 +344,3 @@ def canopy_cover(
     return (cc_prev, cc, cc_ns, ccx_act, ccx_act_ns, ccx_w, ccx_w_ns, cc0_adj,
             protected_seed, crop_dead, premat_senes, ccx_early_sen, t_early_sen, cc_adj,
             cc_adj_ns, ksw_exp, ksw_sto, ksw_sen, ksw_pol, ksw_sto_lin)
-
-
-def call_from_fork(Crop, prof, Soil_zTop, InitCond, gdd, et0, growing_season):
-    """Drop-in replacement with the fork's arguments: unpacks the crop, calls the port, writes the
-    results to the state and returns it. Canopy values become numpy floats and flags bools, as
-    in the fork."""
-    c = InitCond
-    out = canopy_cover(
-        Crop.CalendarType, Crop.Emergence, Crop.Maturity, Crop.CanopyDevEnd, Crop.Senescence,
-        Crop.CC0, Crop.CCx, Crop.CGC, Crop.CDC,
-        Crop.p_up, Crop.p_lo, Crop.ETadj, Crop.beta, Crop.fshape_w, Crop.Zmin, Crop.Aer,
-        *stress_constants(Crop.p_up, Crop.p_lo, Crop.fshape_w),
-        prof, Soil_zTop,
-        c.canopy_cover_ns, c.canopy_cover, bool(c.protected_seed), c.ccx_act, c.crop_dead,
-        c.t_early_sen, c.ccx_w,
-        c.z_root, c.th, c.dap, c.delayed_cds, c.gdd_cum, c.delayed_gdds,
-        c.cc0_adj, c.ccx_act_ns, c.ccx_w_ns, c.ccx_early_sen, c.premat_senes,
-        c.exp, c.sto, c.sen, c.pol, c.sto_lin,
-        gdd, et0, growing_season,
-        root_zone_static(prof, float(c.z_root), float(Soil_zTop), float(Crop.Zmin),
-                         float(Crop.Aer)))
-    f = np.float64
-    c.cc_prev = f(out[0])
-    c.canopy_cover = f(out[1])
-    c.canopy_cover_ns = f(out[2])
-    c.ccx_act = f(out[3])
-    c.ccx_act_ns = f(out[4])
-    c.ccx_w = f(out[5])
-    c.ccx_w_ns = f(out[6])
-    c.cc0_adj = f(out[7])
-    c.protected_seed = out[8]
-    c.crop_dead = out[9]
-    c.premat_senes = out[10]
-    c.ccx_early_sen = f(out[11])
-    c.t_early_sen = f(out[12])
-    c.canopy_cover_adj = f(out[13])
-    c.canopy_cover_adj_ns = f(out[14])
-    c.exp, c.sto, c.sen, c.pol, c.sto_lin = out[15:]
-    return c

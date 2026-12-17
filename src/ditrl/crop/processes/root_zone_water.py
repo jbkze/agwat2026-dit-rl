@@ -6,7 +6,7 @@ and profile, and every call rounds about a hundred products. Most of them do not
 water content, so `_day` computes the static part once per day and passes it on. The arithmetic
 is the fork's, operation by operation and in the same order (numba's `round`, as in the fork's
 compiled function), so the results are the same bits; `ditrl golden compare --season compiled`
-checks it, and `root_zone_water` below composes the two parts for every other caller.
+checks it.
 """
 
 from __future__ import annotations
@@ -102,12 +102,6 @@ def root_zone_dynamic(static, prof, th):
         taw_zt_out = taw_rz
     return (wr_act, dr_zt, dr_rz, taw_zt_out, taw_rz, th_rz_act, th_rz_s, th_rz_fc, th_rz_wp,
             th_rz_dry, th_rz_aer)
-
-
-@njit(cache=True)
-def root_zone_water(prof, z_root, th, z_top, zmin, aer):
-    """The fork's root_zone_water, from the two parts."""
-    return root_zone_dynamic(root_zone_static(prof, z_root, z_top, zmin, aer), prof, th)
 
 
 # Layout of a season's row in SeasonBatch.rz_cache: the key (root depth, Zmin, Aer, top soil

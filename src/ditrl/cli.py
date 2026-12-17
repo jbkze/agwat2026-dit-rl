@@ -6,7 +6,7 @@
     ditrl export  stage1                       result tables of the finished jobs -> results/
     ditrl report                               figures, tables and README block from results/
     ditrl assets  stage | export | check       paper figures, tables and macros from results/
-    ditrl golden  record | compare [--ports]   reference seasons of the crop model, compiled ports
+    ditrl golden  record | compare             reference seasons of the crop model, compiled step
     ditrl speed   [--with-golden]              seasons per second, fork against compiled step
     ditrl batch   check | run <selection>      DRL training in batches of agents (ditrl.training)
     ditrl batch   regress record | compare     reference trainings of the batched trainer
@@ -87,20 +87,14 @@ def cmd_golden(args) -> None:
     if args.action == "record":
         golden.record(plan)
         return
-    compiled_season = args.season == "compiled"
-    if compiled_season:
-        ports = []
-    else:
-        from ditrl.crop.fork import PORTS
-        ports = args.ports or sorted(PORTS)
-    raise SystemExit(0 if golden.compare(plan, ports, compiled_season) else 1)
+    raise SystemExit(0 if golden.compare(plan) else 1)
 
 
 def cmd_speed(args) -> None:
     from ditrl.crop import speed
     report = speed.run(Plan.load(args.plan), args.runs / "speed", args.with_golden)
     checks = report.get("golden", {})
-    golden_ok = checks.get("ports_identical", True) and checks.get("compiled_step_identical", True)
+    golden_ok = checks.get("compiled_step_identical", True)
     same = all(r["same_as_fork"] is not False for r in report["compiled"])
     raise SystemExit(0 if same and golden_ok else 1)
 
@@ -169,14 +163,12 @@ def main() -> None:
     assets.set_defaults(func=cmd_assets)
     golden = commands.add_parser("golden", help="reference seasons of the crop model")
     golden.add_argument("action", choices=["record", "compare"])
-    golden.add_argument("--ports", nargs="+", metavar="FUNCTION",
-                        help="compare: compiled ports to switch on (default: all)")
-    golden.add_argument("--season", choices=["fork", "compiled"], default="fork",
-                        help="compare: the fork's daily step with ports, or the compiled step")
+    golden.add_argument("--season", choices=["compiled"], default="compiled",
+                        help="compare: the season to check, the compiled daily step")
     golden.set_defaults(func=cmd_golden)
     speed = commands.add_parser("speed", help="seasons per second, fork against compiled step")
     speed.add_argument("--with-golden", action="store_true",
-                       help="first record the reference seasons here and compare ports and step")
+                       help="first record the reference seasons here and compare the step")
     speed.set_defaults(func=cmd_speed)
     batch = commands.add_parser("batch", help="DRL training in batches of agents (ditrl.training)")
     batch.add_argument("action", choices=["check", "run", "regress"])

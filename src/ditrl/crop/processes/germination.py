@@ -62,18 +62,3 @@ def germination(germinated, protected_seed, delayed_cds, delayed_gdds, th, z_ger
         delayed_cds = 0.0
         delayed_gdds = 0.0
     return germinated, protected_seed, delayed_cds, delayed_gdds
-
-
-def call_from_fork(InitCond, Soil_zGerm, prof, Crop_GermThr, Crop_PlantMethod, gdd,
-                   growing_season):
-    """Drop-in replacement with the fork's arguments: writes the results to the state and returns
-    it. The delay in calendar days stays an integer, as in the fork."""
-    germinated, protected_seed, delayed_cds, delayed_gdds = germination(
-        InitCond.germination, bool(InitCond.protected_seed), InitCond.delayed_cds,
-        InitCond.delayed_gdds, InitCond.th, Soil_zGerm, prof.dz, prof.dzsum, prof.th_fc,
-        prof.th_wp, Crop_GermThr, Crop_PlantMethod, gdd, growing_season)
-    InitCond.germination = germinated
-    InitCond.protected_seed = protected_seed
-    InitCond.delayed_cds = int(delayed_cds)
-    InitCond.delayed_gdds = delayed_gdds
-    return InitCond

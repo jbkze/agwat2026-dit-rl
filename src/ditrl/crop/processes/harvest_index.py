@@ -15,11 +15,11 @@ root zone water and the stress coefficients.
 """
 
 import numpy as np
-from ditrl.crop.processes.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
+from ditrl.crop.processes.root_zone_water import STATIC, root_zone_dynamic
 from numba import b1, f8, i8, njit
 
 from ditrl.crop.processes.transpiration import PROFILE_TUPLE
-from ditrl.crop.processes.water_stress import stress_constants, water_stress
+from ditrl.crop.processes.water_stress import water_stress
 
 
 @njit((i8, f8, f8, f8, i8, f8, f8, f8, f8), cache=True, error_model="numpy")
@@ -293,27 +293,3 @@ def harvest_index(
         hi = 0.0
         hi_adj = 0.0
     return pre_adj, f_pre, f_pol, s_cor1, s_cor2, fpost_upp, fpost_dwn, f_post, hi, hi_adj
-
-
-def call_from_fork(prof, Soil_zTop, Crop, InitCond, et0, temp_max, temp_min, growing_season):
-    """Drop-in replacement with the fork's arguments: unpacks the crop and the state, calls the
-    port, writes the state back and returns the same state object, as the fork does."""
-    c = InitCond
-    (c.pre_adj, c.f_pre, c.f_pol, c.s_cor1, c.s_cor2, c.fpost_upp, c.fpost_dwn, c.f_post,
-     c.harvest_index, c.harvest_index_adj) = harvest_index(
-        prof, Soil_zTop,
-        Crop.Zmin, Crop.Aer, Crop.p_up, Crop.p_lo, Crop.ETadj, Crop.beta, Crop.fshape_w,
-        *stress_constants(Crop.p_up, Crop.p_lo, Crop.fshape_w),
-        Crop.PolHeatStress, Crop.Tmax_lo, Crop.Tmax_up, Crop.fshape_b, Crop.PolColdStress,
-        Crop.Tmin_up, Crop.Tmin_lo,
-        Crop.HIstartCD, Crop.CropType, Crop.dHI_pre, Crop.FloweringCD, Crop.CCmin, Crop.exc,
-        Crop.HI0, Crop.dHI0,
-        Crop.CanopyDevEndCD, Crop.a_HI, Crop.b_HI, Crop.YldFormCD, Crop.HIendCD,
-        c.z_root, c.th, c.t_early_sen, c.hi_ref, c.dap, c.delayed_cds, c.yield_form, c.biomass,
-        c.biomass_ns, c.canopy_cover,
-        c.harvest_index, c.harvest_index_adj, c.pre_adj, c.f_pre, c.f_pol, c.s_cor1, c.s_cor2,
-        c.fpost_upp, c.fpost_dwn, c.f_post,
-        et0, temp_max, temp_min, growing_season,
-        root_zone_static(prof, float(c.z_root), float(Soil_zTop), float(Crop.Zmin),
-                         float(Crop.Aer)))
-    return c

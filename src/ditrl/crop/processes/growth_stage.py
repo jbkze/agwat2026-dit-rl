@@ -25,12 +25,3 @@ def growth_stage(stage, calendar_type, dap, delayed_cds, gdd_cum, delayed_gdds,
     else:
         stage = 0
     return stage
-
-
-def call_from_fork(Crop, InitCond, growing_season):
-    """Drop-in replacement with the fork's arguments: sets the stage on the state and returns it."""
-    InitCond.growth_stage = growth_stage(
-        InitCond.growth_stage, Crop.CalendarType, InitCond.dap, InitCond.delayed_cds,
-        InitCond.gdd_cum, InitCond.delayed_gdds, Crop.Canopy10Pct, Crop.MaxCanopy, Crop.Senescence,
-        growing_season)
-    return InitCond

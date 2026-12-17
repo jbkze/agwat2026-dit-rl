@@ -305,12 +305,3 @@ def soil_evaporation(
     # potential evaporation, kept for the irrigation calculations of the next day
     e_pot = es_pot
     return e_pot, th, stage2, w_stage2, w_surf, surface_storage, evap_z, es_act, es_pot
-
-
-def call_from_fork(evap_time_steps, sim_off_season, time_step_counter, prof, *rest):
-    """Drop-in replacement with the fork's arguments: unpacks the profile, calls the port and
-    returns the stage-2 flag as a bool, as the fork does."""
-    out = soil_evaporation(evap_time_steps, sim_off_season, time_step_counter,
-                           prof.dz, prof.dzsum, prof.th_s, prof.th_fc, prof.th_wp, prof.th_dry,
-                           *rest)
-    return out[0], out[1], bool(out[2]), *out[3:]

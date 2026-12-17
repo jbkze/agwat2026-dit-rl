@@ -177,9 +177,9 @@ oracle:
     end_margin_days: 20
 
 # --- Reference seasons of the crop model -----------------------------------------------------------
-# Compiled ports of AquaCrop functions (src/ditrl/compiled/) must reproduce the pinned fork exactly.
-#   ditrl golden record              daily model state and outputs of these seasons, fork only
-#   ditrl golden compare [--ports]   the same seasons with compiled ports, compared day by day
+# The compiled crop model (src/ditrl/crop/) must reproduce the pinned fork exactly.
+#   ditrl golden record    daily model state and outputs of these seasons, fork only
+#   ditrl golden compare   the same seasons through the compiled daily step, compared day by day
 # A season starts like a DRL season (sites.py). On every `every`-th day from the first decision on,
 # the pattern applies its depth, or a depth drawn from `depths` when it lists several; with a
 # budget, irrigation stops once the budget is used up. The full file is rebuilt from the pinned
