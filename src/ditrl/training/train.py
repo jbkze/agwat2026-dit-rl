@@ -82,6 +82,7 @@ class Outcome:
 
 def _env(starts, group: Group, jobs: list[AgentJob], per_agent: int, years_of, *,
          scale=None, seed=0, auto_reset=True, cache_size=600_000) -> BatchEnv:
+    """A BatchEnv with `per_agent` seasons for every job, on the years years_of(job)."""
     rep = lambda values: [v for v in values for _ in range(per_agent)]   # noqa: E731
     return BatchEnv(starts, group.features, group.interval, rep([j.budgets for j in jobs]),
                     rep([j.constraint for j in jobs]), rep([j.reward for j in jobs]),
@@ -93,6 +94,7 @@ def _env(starts, group: Group, jobs: list[AgentJob], per_agent: int, years_of, *
 
 
 def _random_actions(env: BatchEnv, rng: np.random.Generator):
+    """A random action for every season, among the depths its policy masks allow."""
     if env.depths is None:
         return rng.uniform(-1.0, 1.0, size=(env.n, 1)).astype(np.float32)
     allowed = env.policy_masks()
@@ -141,24 +143,22 @@ class Evaluation:
                         scale=scales, auto_reset=False, cache_size=20_000)
 
     def __call__(self, agents: Agents) -> list[list[dict]]:
-        return _evaluate(self.env, agents, self.lengths, self.per, self.years, self.budgets)
-
-
-def _evaluate(env: BatchEnv, agents, lengths, per, years, budgets) -> list[list[dict]]:
-    n_agents = len(lengths)
-    obs = env.reset(years=years, budgets=budgets)
-    results = [dict() for _ in range(env.n)]
-    while not env.finished.all():
-        masks = None if env.depths is None else env.policy_masks().reshape(n_agents, per, -1)
-        actions, _, _ = agents.act(obs.reshape(n_agents, per, -1), masks, deterministic=True)
-        actions = actions.reshape(env.n, -1) if agents.continuous else actions.reshape(-1)
-        obs, _, _, ended = env.step(actions)
-        for k, b in enumerate(ended["index"]):
-            results[b] = {"year": int(ended["year"][k]), "budget_mm": float(budgets[b]),
-                          "yield_t_ha": float(ended["yield_t_ha"][k]),
-                          "irrigation_mm": float(ended["irrigation_mm"][k]),
-                          "crop_dead": bool(ended["crop_dead"][k])}
-    return [results[a * per: a * per + lengths[a]] for a in range(n_agents)]
+        """The seasons of every agent, in the order of its cases."""
+        env, per, budgets = self.env, self.per, self.budgets
+        n_agents = len(self.lengths)
+        obs = env.reset(years=self.years, budgets=budgets)
+        results = [dict() for _ in range(env.n)]
+        while not env.finished.all():
+            masks = None if env.depths is None else env.policy_masks().reshape(n_agents, per, -1)
+            actions, _, _ = agents.act(obs.reshape(n_agents, per, -1), masks, deterministic=True)
+            actions = actions.reshape(env.n, -1) if agents.continuous else actions.reshape(-1)
+            obs, _, _, ended = env.step(actions)
+            for k, b in enumerate(ended["index"]):
+                results[b] = {"year": int(ended["year"][k]), "budget_mm": float(budgets[b]),
+                              "yield_t_ha": float(ended["yield_t_ha"][k]),
+                              "irrigation_mm": float(ended["irrigation_mm"][k]),
+                              "crop_dead": bool(ended["crop_dead"][k])}
+        return [results[a * per: a * per + self.lengths[a]] for a in range(n_agents)]
 
 
 def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: int = 0,
