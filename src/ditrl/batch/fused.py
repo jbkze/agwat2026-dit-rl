@@ -63,20 +63,29 @@ def _libm_log(x):
 
 
 @njit(cache=True)
-def _fastmath_mismatches(x, wide):
-    """Values of x for which ditrl.batch.fastmath's tanh (also its 16-wide form, if `wide`) or exp
-    gives other bits than numba's np.tanh or np.exp (the C library)."""
+def _fastmath_mismatches(x):
+    """Values of x for which ditrl.batch.fastmath's tanh, exp or log gives other bits than numba's
+    np.tanh, np.exp or np.log (the C library)."""
     t = np.empty_like(x)
-    v = np.empty_like(x)
     fastmath.tanh32_into(x, t)
-    if wide:
-        fastmath.tanh32_vec_into(x, v)
     bad = 0
     for i in range(x.size):
-        want = np.tanh(x[i])
-        if (fastmath._differ(t[i], want) or (wide and fastmath._differ(v[i], want))
+        if (fastmath._differ(t[i], np.tanh(x[i]))
                 or fastmath._differ(fastmath.exp32(x[i]), np.exp(x[i]))
                 or fastmath._differ(fastmath.log32(x[i]), np.log(x[i]))):
+            bad += 1
+    return bad
+
+
+@njit(cache=True)
+def _wide_tanh_mismatches(x):
+    """Values of x for which the 16-wide tanh gives other bits than numba's np.tanh. A function of
+    its own, so that numba compiles the AVX-512 code only where the processor has AVX-512."""
+    v = np.empty_like(x)
+    fastmath.tanh32_vec_into(x, v)
+    bad = 0
+    for i in range(x.size):
+        if fastmath._differ(v[i], np.tanh(x[i])):
             bad += 1
     return bad
 
@@ -90,7 +99,9 @@ def _fastmath_agrees() -> bool:
     rng = np.random.default_rng(0)
     x = np.concatenate([rng.integers(0, 2**32, 1 << 22, dtype=np.uint32).view(np.float32),
                         (np.arange(-10 * 2**16, 10 * 2**16 + 1) / 2**16).astype(np.float32)])
-    return _fastmath_mismatches(x, fastmath.HAS_AVX512) == 0
+    if _fastmath_mismatches(x):
+        return False
+    return not fastmath.HAS_AVX512 or _wide_tanh_mismatches(x) == 0
 
 
 # The tanh of the hidden layers and every exp of the update and of act_agent: fastmath where it
