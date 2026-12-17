@@ -170,11 +170,17 @@ def _minibatch_grads(a, epoch, start, pi, vf, log_std, pi_sizes, pi_offsets, vf_
     bs = stop - start
     idx = orders[a, epoch, start:stop]
     x = view2d(x_ws, 0, bs, n_obs)
+    # plain loops: numba's slice assignment goes through its general indexing, element by element
     for i in range(bs):
-        x[i] = obs[a, idx[i]]
-    g_pi[:] = 0.0
-    g_vf[:] = 0.0
-    g_ls[:] = 0.0
+        k = idx[i]
+        for p in range(n_obs):
+            x[i, p] = obs[a, k, p]
+    for j in range(g_pi.shape[0]):
+        g_pi[j] = np.float32(0.0)
+    for j in range(g_vf.shape[0]):
+        g_vf[j] = np.float32(0.0)
+    for j in range(g_ls.shape[0]):
+        g_ls[j] = np.float32(0.0)
     # advantages normalized over the minibatch (unbiased standard deviation)
     advs = advs_ws[:bs]
     for i in range(bs):

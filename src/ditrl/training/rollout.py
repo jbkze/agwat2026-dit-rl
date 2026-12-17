@@ -80,7 +80,8 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
     for t in range(t_start, n_steps):
         for b in range(n):
             a, e = b // envs, b % envs
-            obs3[a, e, :] = obs_now[b, :]
+            for p in range(n_obs):   # plain loops: numba's slice assignment is slow
+                obs3[a, e, p] = obs_now[b, p]
             if not continuous:   # as in sb3: only the "mask" constraint masks the policy
                 masked = constraint[b] == MASK
                 for j in range(n_act):
@@ -157,19 +158,22 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
         if env_step(proposed, env_rng, *env_args, reward, done, ended_year, ended_yield,
                     ended_irrigation, ended_dead):
             return MASKED, t, steps
-        buf_obs[t] = obs3
-        buf_logp[t] = logp
-        buf_values[t] = values
-        if continuous:
-            buf_actions_c[t] = actions_c
-        else:
-            buf_actions_d[t] = actions_d
-            buf_masks[t] = masks
         for b in range(n):
             a, e = b // envs, b % envs
+            for p in range(n_obs):
+                buf_obs[t, a, e, p] = obs3[a, e, p]
+                obs_now[b, p] = env_obs[b, p]
+            buf_logp[t, a, e] = logp[a, e]
+            buf_values[t, a, e] = values[a, e]
+            if continuous:
+                for j in range(n_act):
+                    buf_actions_c[t, a, e, j] = actions_c[a, e, j]
+            else:
+                buf_actions_d[t, a, e] = actions_d[a, e]
+                for j in range(n_act):
+                    buf_masks[t, a, e, j] = masks[a, e, j]
             buf_rewards[t, a, e] = np.float32(reward[b])
             buf_dones[t, a, e] = np.float32(1.0) if done[b] else np.float32(0.0)
-        obs_now[:, :] = env_obs
         steps += envs
         for b in range(n):
             if done[b]:
