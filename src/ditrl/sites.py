@@ -138,7 +138,9 @@ def simulate_schedule(site: Site, year: int, daily_depths: np.ndarray) -> dict:
     """A whole season with a fixed irrigation schedule (mm per day from planting)."""
     dates = pd.date_range(f"{year}/{site.planting_date}", periods=len(daily_depths))
     schedule = pd.DataFrame({"Date": dates, "Depth": np.asarray(daily_depths, float)})
-    irrigation = IrrigationManagement(irrigation_method=SCHEDULE, Schedule=schedule)
+    # AquaCrop caps every scheduled event at MaxIrr (25 mm by default); the schedule sets the depth.
+    irrigation = IrrigationManagement(irrigation_method=SCHEDULE, Schedule=schedule,
+                                      MaxIrr=NO_SINGLE_DEPTH_CAP_MM)
     model = new_model(site, year, irrigation)
     model.run_model(till_termination=True)
     return season_result(model)
