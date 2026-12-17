@@ -20,6 +20,10 @@ make image
 docker run --rm -v "$PWD/runs:/runs" ditrl:<commit> --runs /runs run stage1 --shard 1/2 --workers 8
 ```
 
+**Batched trainer.** `ditrl --runs runs/batch batch run <selection>` trains the DRL jobs of a selection in groups of agents (see `src/ditrl/training/run.py`). On Apple silicon it starts one process per performance core, and on other machines one process per core, leaving two cores free. Each process gets an equal share of the cores as threads, so an M3 MacBook Air runs 4 processes of 2 threads. The options `--workers` and `--threads` set these numbers, which do not affect the results. The oracles (`ditrl getoptis oracle`, `ditrl cma oracle`) use all cores but one.
+
+**Compiled code.** numba stores compiled functions in `.cache/numba/`, with one folder for each version of the source files that define them. After you change one of these files, the next command compiles everything again, which takes a few minutes. Folders from earlier versions are kept, and you can delete them.
+
 ## Results
 
 Raw results stay outside git, in `runs/` (or wherever `--runs` points):

@@ -32,6 +32,8 @@ np.dot on random data, which agrees only with OpenBLAS's SkylakeX kernels.
 
 from __future__ import annotations
 
+import platform
+
 import numpy as np
 from llvmlite import ir
 from numba import njit, types
@@ -41,6 +43,33 @@ from numba.extending import intrinsic
 from numba.np.arrayobj import populate_array
 
 LANES = 16   # floats per vector of OpenBLAS's SkylakeX kernels (one AVX-512 register)
+
+# Tiles of the sums (`_sum_tiles`): rows per tile for each width of a tile in columns, for the
+# products with one weight matrix (True) and for those with a matrix per agent (False). Every
+# element is summed in the same order whatever the tile, so the tiles choose only the speed. On x86
+# a tile of 16 columns is one AVX-512 register and the columns left over take one masked tile.
+# Elsewhere (ARM's NEON has 4-float registers and no masked loads, which LLVM would emulate lane by
+# lane) the accumulators of a tile fit into the 32 vector registers, and the columns left over go
+# in tiles of 8, 4 and 1 with more rows, so that enough chains run side by side.
+MASKED_TAIL = platform.machine().lower() in ("x86_64", "amd64")
+if MASKED_TAIL:
+    TILE = {True: {LANES: 8}, False: {LANES: 8}}
+else:
+    TILE = {True: {16: 4, 8: 8, 4: 16, 1: 16}, False: {16: 2}}
+
+
+@intrinsic
+def fma(typingctx, a, b, c):
+    """a * b + c with one rounding (llvm.fma), for three float32 or three float64."""
+    if not (a == b == c and a in (types.float32, types.float64)):
+        return None
+
+    def codegen(context, builder, signature, args):
+        ty = context.get_value_type(a)
+        name = "llvm.fma.f32" if a == types.float32 else "llvm.fma.f64"
+        fn = cgutils.get_or_insert_function(builder.module, ir.FunctionType(ty, [ty] * 3), name)
+        return builder.call(fn, args)
+    return a(a, b, c), codegen
 
 
 @intrinsic
@@ -71,25 +100,173 @@ def view2d(typingctx, buf, at, rows, cols):
     return sig, codegen
 
 
+def _sum_tiles(context, builder, mode, n, k, c0, c1, a_ptr, w_ptr, o_ptr, shared_w):
+    """The sums of `_chains_codegen` for the rows 0 .. n-1 and the columns c0 .. c1-1 of out, in
+    tiles of the sizes TILE[shared_w] gives: k terms per element, a_ptr(i, p) the address (i8*) of
+    term p of row i, w_ptr(i, p, col) that of w[p, col] for row i (the same for every row if
+    shared_w) and o_ptr(i, col) that of out[i, col], col in bytes. The accumulators of a tile stay
+    in vector registers for the whole sum. The order of the sums of an element does not depend on
+    the tile, so neither do the bits."""
+    i64, i32, i1 = ir.IntType(64), ir.IntType(32), ir.IntType(1)
+    f32 = ir.FloatType()
+    mod = builder.module
+    rows_of = TILE[shared_w]   # rows per tile of each width
+    width = max(rows_of)
+    rows_max = max(rows_of.values())
+    align = ir.Constant(i32, 4)
+
+    def const(v):
+        return ir.Constant(i64, v)
+
+    def vtype(w):
+        return f32 if w == 1 else ir.VectorType(f32, w)
+
+    def fma_of(w):
+        ty = vtype(w)
+        name = "llvm.fma.f32" if w == 1 else f"llvm.fma.v{w}f32"
+        return cgutils.get_or_insert_function(mod, ir.FunctionType(ty, [ty] * 3), name)
+
+    def zero(w):
+        return ir.Constant(f32, 0.0) if w == 1 else ir.Constant(vtype(w), [0.0] * w)
+
+    slots = {}   # accumulators per vector width: (accs, sums, odds), rows_max each
+
+    def accumulators(w):
+        if w not in slots:
+            slots[w] = tuple([cgutils.alloca_once(builder, vtype(w)) for _ in range(rows_max)]
+                             for _ in range(3))
+        return slots[w]
+
+    def splat(x, w):
+        if w == 1:
+            return x
+        v = builder.insert_element(ir.Constant(vtype(w), ir.Undefined), x, ir.Constant(i32, 0))
+        return builder.shuffle_vector(v, v, ir.Constant(ir.VectorType(i32, w), [0] * w))
+
+    def tile(i0, r, col, w, mask):
+        """Rows i0 .. i0+r-1 and columns col .. col+w-1 (col in elements); with a mask, only
+        its lanes are loaded and stored."""
+        accs, sums, odds = accumulators(w)
+        fma_w = fma_of(w)
+        vptr = vtype(w).as_pointer()
+        col_b = builder.mul(col, const(4))
+        if mask is not None:
+            load_m = cgutils.get_or_insert_function(
+                mod, ir.FunctionType(vtype(w), [vptr, i32, ir.VectorType(i1, w), vtype(w)]),
+                f"llvm.masked.load.v{w}f32.p0v{w}f32")
+            store_m = cgutils.get_or_insert_function(
+                mod, ir.FunctionType(ir.VoidType(), [vtype(w), vptr, i32, ir.VectorType(i1, w)]),
+                f"llvm.masked.store.v{w}f32.p0v{w}f32")
+
+        def load_w(i, p):
+            ptr = builder.bitcast(w_ptr(i, p, col_b), vptr)
+            if mask is None:
+                return builder.load(ptr, align=4)
+            return builder.call(load_m, [ptr, align, mask, zero(w)])
+
+        def chain(p0, count, into, step=1):
+            """into[q] = terms p0, p0 + step, ... (count of them) of row i0 + q, one fused
+            chain from zero."""
+            for acc in into[:r]:
+                builder.store(zero(w), acc)
+            with cgutils.for_range(builder, count) as loop:
+                p = builder.add(p0, builder.mul(loop.index, const(step)))
+                shared = load_w(i0, p) if shared_w else None
+                for q in range(r):
+                    i = builder.add(i0, const(q))
+                    wv = shared if shared_w else load_w(i, p)
+                    x = builder.load(builder.bitcast(a_ptr(i, p), f32.as_pointer()))
+                    builder.store(builder.call(fma_w, [splat(x, w), wv, builder.load(into[q])]),
+                                  into[q])
+
+        def add_block(p0, size):
+            if mode == "parity" and size >= 4:   # even and odd terms summed apart
+                chain(p0, const(size // 2), accs, 2)
+                chain(builder.add(p0, const(1)), const(size // 2), odds, 2)
+                for q in range(r):
+                    builder.store(builder.fadd(builder.load(accs[q]), builder.load(odds[q])),
+                                  accs[q])
+            else:
+                chain(p0, const(size), accs)
+            for q in range(r):
+                builder.store(builder.fadd(builder.load(sums[q]), builder.load(accs[q])), sums[q])
+
+        if mode != "chain":   # blocks of 8 terms while 8 are left, then 4, 2 and 1
+            for total in sums[:r]:
+                builder.store(zero(w), total)
+            n8 = builder.lshr(k, const(3))
+            with cgutils.for_range(builder, n8) as blk:
+                add_block(builder.mul(blk.index, const(8)), 8)
+            p = builder.mul(n8, const(8))
+            for size in (4, 2, 1):
+                has = builder.icmp_unsigned("!=", builder.and_(k, const(size)), const(0))
+                with builder.if_then(has):
+                    add_block(p, size)
+                p = builder.select(has, builder.add(p, const(size)), p)
+            result = sums
+        else:
+            chain(const(0), k, accs)
+            result = accs
+        for q in range(r):
+            ptr = builder.bitcast(o_ptr(builder.add(i0, const(q)), col_b), vptr)
+            if mask is None:
+                builder.store(builder.load(result[q]), ptr, align=4)
+            else:
+                builder.call(store_m, [builder.load(result[q]), ptr, align, mask])
+
+    def columns(each):
+        """each(col, w, mask) for the tiles of columns c0 .. c1-1: whole tiles of `width`
+        columns, then the columns left, in one masked tile where masked loads are native (x86),
+        else in tiles of 8, 4 and 1 columns."""
+        full = builder.udiv(builder.sub(c1, c0), const(width))
+        with cgutils.for_range(builder, full) as jb:
+            each(builder.add(c0, builder.mul(jb.index, const(width))), width, None)
+        start = builder.add(c0, builder.mul(full, const(width)))
+        if MASKED_TAIL:
+            left = builder.sub(c1, start)
+            lanes = ir.Constant(ir.VectorType(i64, width), list(range(width)))
+            with builder.if_then(builder.icmp_unsigned(">", left, const(0))):
+                v = builder.insert_element(ir.Constant(ir.VectorType(i64, width), ir.Undefined),
+                                           left, ir.Constant(i32, 0))
+                v = builder.shuffle_vector(v, v, ir.Constant(ir.VectorType(i32, width),
+                                                             [0] * width))
+                each(start, width, builder.icmp_unsigned("<", lanes, v))
+            return
+        for w in (8, 4):
+            if w < width:
+                has = builder.icmp_unsigned(">=", builder.sub(c1, start), const(w))
+                with builder.if_then(has):
+                    each(start, w, None)
+                start = builder.select(has, builder.add(start, const(w)), start)
+        with cgutils.for_range(builder, builder.sub(c1, start)) as js:
+            each(builder.add(start, js.index), 1, None)
+
+    def rows(top, each):
+        """each(i0, r) for the rows in blocks of `top` rows, then of top/2, top/4, .. 1."""
+        full_rows = builder.udiv(n, const(top))
+        with cgutils.for_range(builder, full_rows) as ib:
+            each(builder.mul(ib.index, const(top)), top)
+        done = builder.mul(full_rows, const(top))
+        r = top // 2
+        while r >= 1:
+            has = builder.icmp_unsigned(">=", builder.sub(n, done), const(r))
+            with builder.if_then(has):
+                each(done, r)
+            done = builder.select(has, builder.add(done, const(r)), done)
+            r //= 2
+
+    if shared_w:   # one w: a column tile of it serves every row; rows per tile by its width
+        columns(lambda col, w, mask: rows(rows_of[w], lambda i0, r: tile(i0, r, col, w, mask)))
+    else:   # a w per row: the rows of a tile go through all their columns while w is in cache
+        rows(rows_of[width], lambda i0, r: columns(lambda col, w, mask: tile(i0, r, col, w, mask)))
+
+
 def _chains_codegen(mode):
     """Code of `_chains` (mode "chain"), `_block_chains` ("blocks") and `_parity_chains`
     ("parity")."""
 
     def codegen(context, builder, signature, args):
-        i64, i32, i1 = ir.IntType(64), ir.IntType(32), ir.IntType(1)
-        f32 = ir.FloatType()
-        vec = ir.VectorType(f32, LANES)
-        vmask = ir.VectorType(i1, LANES)
-        vptr = vec.as_pointer()
         i8p = ir.IntType(8).as_pointer()
-        mod = builder.module
-        fma_v = cgutils.get_or_insert_function(mod, ir.FunctionType(vec, [vec] * 3),
-                                               "llvm.fma.v16f32")
-        load_m = cgutils.get_or_insert_function(
-            mod, ir.FunctionType(vec, [vptr, i32, vmask, vec]), "llvm.masked.load.v16f32.p0v16f32")
-        store_m = cgutils.get_or_insert_function(
-            mod, ir.FunctionType(ir.VoidType(), [vec, vptr, i32, vmask]),
-            "llvm.masked.store.v16f32.p0v16f32")
         aa = context.make_array(signature.args[0])(context, builder, args[0])
         bb = context.make_array(signature.args[2])(context, builder, args[2])
         oo = context.make_array(signature.args[3])(context, builder, args[3])
@@ -106,89 +283,14 @@ def _chains_codegen(mode):
         a_data = builder.bitcast(aa.data, i8p)
         b_data = builder.bitcast(bb.data, i8p)
         o_data = builder.bitcast(oo.data, i8p)
-        zero = ir.Constant(vec, [0.0] * LANES)
-        lanes = ir.Constant(ir.VectorType(i64, LANES), list(range(LANES)))
-        align = ir.Constant(i32, 4)
-        accs = [cgutils.alloca_once(builder, vec) for _ in range(8)]
-        sums = [cgutils.alloca_once(builder, vec) for _ in range(8)]
-        odds = [cgutils.alloca_once(builder, vec) for _ in range(8)]
-
-        def const(v):
-            return ir.Constant(i64, v)
-
-        n_cols = builder.udiv(builder.add(m, const(LANES - 1)), const(LANES))
-
-        def splat(x, ty):
-            v = builder.insert_element(ir.Constant(ir.VectorType(ty, LANES), ir.Undefined), x,
-                                       ir.Constant(i32, 0))
-            return builder.shuffle_vector(v, v, ir.Constant(ir.VectorType(i32, LANES), [0] * LANES))
-
-        def chain(i0, r, col, mask, p0, count, into=accs, step=1):
-            """into[q] = terms p0, p0 + step, ... (count of them) of row i0 + q, one fused chain
-            from zero."""
-            for acc in into[:r]:
-                builder.store(zero, acc)
-            with cgutils.for_range(builder, count) as loop:
-                p = builder.add(p0, builder.mul(loop.index, const(step)))
-                bp = builder.gep(b_data, [builder.add(builder.mul(p, b_strides[0]), col)])
-                w = builder.call(load_m, [builder.bitcast(bp, vptr), align, mask, zero])
-                for q in range(r):
-                    row = builder.mul(builder.add(i0, const(q)), sa_i)
-                    ap = builder.gep(a_data, [builder.add(row, builder.mul(p, sa_p))])
-                    x = builder.load(builder.bitcast(ap, f32.as_pointer()))
-                    builder.store(builder.call(fma_v, [splat(x, f32), w, builder.load(into[q])]),
-                                  into[q])
-
-        def add_block(i0, r, col, mask, p0, size):
-            if mode == "parity" and size >= 4:   # even and odd terms summed apart
-                chain(i0, r, col, mask, p0, const(size // 2), accs, 2)
-                chain(i0, r, col, mask, builder.add(p0, const(1)), const(size // 2), odds, 2)
-                for q in range(r):
-                    builder.store(builder.fadd(builder.load(accs[q]), builder.load(odds[q])),
-                                  accs[q])
-            else:
-                chain(i0, r, col, mask, p0, const(size))
-            for q in range(r):
-                builder.store(builder.fadd(builder.load(sums[q]), builder.load(accs[q])), sums[q])
-
-        def rows(i0, r):
-            """Rows i0 .. i0 + r - 1 of out."""
-            with cgutils.for_range(builder, n_cols) as jb:
-                j0 = builder.mul(jb.index, const(LANES))
-                mask = builder.icmp_unsigned("<", lanes, splat(builder.sub(m, j0), i64))
-                col = builder.mul(j0, const(4))
-                if mode != "chain":   # blocks of 8 terms while 8 are left, then 4, 2 and 1
-                    for total in sums[:r]:
-                        builder.store(zero, total)
-                    n8 = builder.lshr(k, const(3))
-                    with cgutils.for_range(builder, n8) as blk:
-                        add_block(i0, r, col, mask, builder.mul(blk.index, const(8)), 8)
-                    p = builder.mul(n8, const(8))
-                    for size in (4, 2, 1):
-                        has = builder.icmp_unsigned("!=", builder.and_(k, const(size)), const(0))
-                        with builder.if_then(has):
-                            add_block(i0, r, col, mask, p, size)
-                        p = builder.select(has, builder.add(p, const(size)), p)
-                    result = sums
-                else:
-                    chain(i0, r, col, mask, const(0), k)
-                    result = accs
-                for q in range(r):
-                    op = builder.gep(o_data, [builder.add(builder.mul(builder.add(i0, const(q)),
-                                                                      o_strides[0]), col)])
-                    builder.call(store_m, [builder.load(result[q]), builder.bitcast(op, vptr),
-                                           align, mask])
-
-        n8 = builder.udiv(n, const(8))
-        with cgutils.for_range(builder, n8) as ib:
-            rows(builder.mul(ib.index, const(8)), 8)
-        done = builder.mul(n8, const(8))
-        for r in (4, 2, 1):
-            left = builder.sub(n, done)
-            with builder.if_then(builder.icmp_unsigned(">=", left, const(r))):
-                rows(done, r)
-            done = builder.select(builder.icmp_unsigned(">=", left, const(r)),
-                                  builder.add(done, const(r)), done)
+        _sum_tiles(context, builder, mode, n, k, ir.Constant(ir.IntType(64), 0), m,
+                   lambda i, p: builder.gep(a_data, [builder.add(builder.mul(i, sa_i),
+                                                                 builder.mul(p, sa_p))]),
+                   lambda i, p, col: builder.gep(b_data, [builder.add(builder.mul(p, b_strides[0]),
+                                                                      col)]),
+                   lambda i, col: builder.gep(o_data, [builder.add(builder.mul(i, o_strides[0]),
+                                                                   col)]),
+                   True)
         return context.get_dummy_value()
     return codegen
 
@@ -210,9 +312,8 @@ def _chains(typingctx, a, trans, b, out):
     a slice of its columns).
 
     numba's loops keep a running sum in memory, so each step of a chain waits for the store of
-    the step before; this kernel keeps 16 columns of up to 8 rows in vector registers for the
-    whole chain (llvm.fma.v16f32, the last columns masked). The order of every chain is the
-    same, so the bits are those of a scalar loop."""
+    the step before; this kernel keeps a tile of the result (TILE) in vector registers for the
+    whole chain. The order of every chain is the same, so the bits are those of a scalar loop."""
     sig = _chains_signature(a, trans, b, out)
     return None if sig is None else (sig, _chains_codegen("chain"))
 
@@ -273,20 +374,8 @@ def _agent_chains_codegen(mode):
     row with the weights of its own agent."""
 
     def codegen(context, builder, signature, args):
-        i64, i32, i1 = ir.IntType(64), ir.IntType(32), ir.IntType(1)
-        f32 = ir.FloatType()
-        vec = ir.VectorType(f32, LANES)
-        vmask = ir.VectorType(i1, LANES)
-        vptr = vec.as_pointer()
+        i64 = ir.IntType(64)
         i8p = ir.IntType(8).as_pointer()
-        mod = builder.module
-        fma_v = cgutils.get_or_insert_function(mod, ir.FunctionType(vec, [vec] * 3),
-                                               "llvm.fma.v16f32")
-        load_m = cgutils.get_or_insert_function(
-            mod, ir.FunctionType(vec, [vptr, i32, vmask, vec]), "llvm.masked.load.v16f32.p0v16f32")
-        store_m = cgutils.get_or_insert_function(
-            mod, ir.FunctionType(ir.VoidType(), [vec, vptr, i32, vmask]),
-            "llvm.masked.store.v16f32.p0v16f32")
         xx = context.make_array(signature.args[0])(context, builder, args[0])
         ff = context.make_array(signature.args[1])(context, builder, args[1])
         gg = context.make_array(signature.args[2])(context, builder, args[2])
@@ -300,99 +389,24 @@ def _agent_chains_codegen(mode):
         x_data = builder.bitcast(xx.data, i8p)
         f_data = builder.bitcast(ff.data, i8p)
         o_data = builder.bitcast(oo.data, i8p)
-        zero = ir.Constant(vec, [0.0] * LANES)
-        lanes = ir.Constant(ir.VectorType(i64, LANES), list(range(LANES)))
-        align = ir.Constant(i32, 4)
-        accs = [cgutils.alloca_once(builder, vec) for _ in range(8)]
-        sums = [cgutils.alloca_once(builder, vec) for _ in range(8)]
-        odds = [cgutils.alloca_once(builder, vec) for _ in range(8)]
+        four = ir.Constant(i64, 4)
+        row_bytes = builder.mul(m, four)
 
-        def const(v):
-            return ir.Constant(i64, v)
+        def w_ptr(i, p, col):   # W[p, col] of the agent of row i
+            a = builder.load(builder.gep(gg.data, [i]))
+            base = builder.add(builder.mul(a, f_row), builder.mul(w0, four))
+            return builder.gep(f_data, [builder.add(base, builder.add(builder.mul(p, row_bytes),
+                                                                      col))])
 
-        four = const(4)
-        n_cols = builder.udiv(builder.add(builder.sub(j1, j0), const(LANES - 1)), const(LANES))
-
-        def splat(x, ty):
-            v = builder.insert_element(ir.Constant(ir.VectorType(ty, LANES), ir.Undefined), x,
-                                       ir.Constant(i32, 0))
-            return builder.shuffle_vector(v, v, ir.Constant(ir.VectorType(i32, LANES), [0] * LANES))
-
-        def rows(i0, r):
-            """Rows i0 .. i0 + r - 1 of out, each with the weights of its agent."""
-            bases = []   # the agent's W[0, 0]
-            for q in range(r):
-                a = builder.load(builder.gep(gg.data, [builder.add(i0, const(q))]))
-                bases.append(builder.gep(f_data, [builder.add(builder.mul(a, f_row),
-                                                              builder.mul(w0, four))]))
-
-            def chain(col, mask, p0, count, into=accs, step=1):
-                for acc in into[:r]:
-                    builder.store(zero, acc)
-                with cgutils.for_range(builder, count) as loop:
-                    p = builder.add(p0, builder.mul(loop.index, const(step)))
-                    at = builder.add(builder.mul(builder.mul(p, m), four), col)
-                    for q in range(r):
-                        wp = builder.bitcast(builder.gep(bases[q], [at]), vptr)
-                        w = builder.call(load_m, [wp, align, mask, zero])
-                        xp = builder.gep(x_data, [builder.add(builder.mul(builder.add(i0, const(q)),
-                                                                          x_row),
-                                                              builder.mul(p, four))])
-                        x = builder.load(builder.bitcast(xp, f32.as_pointer()))
-                        builder.store(builder.call(fma_v, [splat(x, f32), w,
-                                                           builder.load(into[q])]), into[q])
-
-            def add_block(col, mask, p0, size):
-                if mode == "parity" and size >= 4:   # even and odd terms summed apart
-                    chain(col, mask, p0, const(size // 2), accs, 2)
-                    chain(col, mask, builder.add(p0, const(1)), const(size // 2), odds, 2)
-                    for q in range(r):
-                        builder.store(builder.fadd(builder.load(accs[q]), builder.load(odds[q])),
-                                      accs[q])
-                else:
-                    chain(col, mask, p0, const(size))
-                for q in range(r):
-                    builder.store(builder.fadd(builder.load(sums[q]), builder.load(accs[q])),
-                                  sums[q])
-
-            with cgutils.for_range(builder, n_cols) as jb:
-                j = builder.add(j0, builder.mul(jb.index, const(LANES)))
-                mask = builder.icmp_unsigned("<", lanes, splat(builder.sub(j1, j), i64))
-                col = builder.mul(j, four)
-                if mode != "chain":   # blocks of 8 terms while 8 are left, then 4, 2 and 1
-                    for total in sums[:r]:
-                        builder.store(zero, total)
-                    n8 = builder.lshr(k, const(3))
-                    with cgutils.for_range(builder, n8) as blk:
-                        add_block(col, mask, builder.mul(blk.index, const(8)), 8)
-                    p = builder.mul(n8, const(8))
-                    for size in (4, 2, 1):
-                        has = builder.icmp_unsigned("!=", builder.and_(k, const(size)), const(0))
-                        with builder.if_then(has):
-                            add_block(col, mask, p, size)
-                        p = builder.select(has, builder.add(p, const(size)), p)
-                    result = sums
-                else:
-                    chain(col, mask, const(0), k)
-                    result = accs
-                for q in range(r):
-                    op = builder.gep(o_data, [builder.add(builder.mul(builder.add(i0, const(q)),
-                                                                      o_row), col)])
-                    builder.call(store_m, [builder.load(result[q]), builder.bitcast(op, vptr),
-                                           align, mask])
-
-        n8 = builder.udiv(n, const(8))
-        with cgutils.for_range(builder, n8) as ib:
-            rows(builder.mul(ib.index, const(8)), 8)
-        done = builder.mul(n8, const(8))
-        for r in (4, 2, 1):
-            left = builder.sub(n, done)
-            with builder.if_then(builder.icmp_unsigned(">=", left, const(r))):
-                rows(done, r)
-            done = builder.select(builder.icmp_unsigned(">=", left, const(r)),
-                                  builder.add(done, const(r)), done)
+        _sum_tiles(context, builder, mode, n, k, j0, j1,
+                   lambda i, p: builder.gep(x_data, [builder.add(builder.mul(i, x_row),
+                                                                 builder.mul(p, four))]),
+                   w_ptr,
+                   lambda i, col: builder.gep(o_data, [builder.add(builder.mul(i, o_row), col)]),
+                   False)
         return context.get_dummy_value()
     return codegen
+
 
 
 def _agent_chains_signature(x, flat, agents, w0, m, j0, j1, out):
@@ -409,8 +423,8 @@ def _agent_chains_signature(x, flat, agents, w0, m, j0, j1, out):
 @intrinsic
 def _agent_chains(typingctx, x, flat, agents, w0, m, j0, j1, out):
     """out[g, j] = x[g, :] @ W_g[:, j] for j0 <= j < j1 as one fused chain over the terms per
-    element, W_g the k x m matrix at flat[agents[g], w0:] (k = x.shape[1]). Up to 8 agents at a
-    time: their chains are independent and run side by side."""
+    element, W_g the k x m matrix at flat[agents[g], w0:] (k = x.shape[1]). Several agents
+    at a time (TILE): their chains are independent and run side by side."""
     sig = _agent_chains_signature(x, flat, agents, w0, m, j0, j1, out)
     return None if sig is None else (sig, _agent_chains_codegen("chain"))
 
@@ -706,6 +720,99 @@ def dot_nt(d, w, wt, out):
         matmul(d, wt, out)
     else:
         np.dot(d, w.T, out)
+
+
+@njit(cache=True)
+def _reference_sum(a, i, w, j, p0, count, step):
+    """Terms p0, p0 + step, .. (count of them) of a[i, :] @ w[:, j], one fused chain from zero,
+    one element at a time."""
+    acc = np.float32(0.0)
+    for c in range(count):
+        p = p0 + c * step
+        acc = fma(a[i, p], w[p, j], acc)
+    return acc
+
+
+@njit(cache=True)
+def _reference(a, w, mode):
+    """The sums of `_chains` (mode 0), `_block_chains` (1) and `_parity_chains` (2) for a @ w, one
+    element at a time."""
+    n, k = a.shape
+    out = np.empty((n, w.shape[1]), np.float32)
+    for i in range(n):
+        for j in range(w.shape[1]):
+            if mode == 0:
+                out[i, j] = _reference_sum(a, i, w, j, 0, k, 1)
+                continue
+            total = np.float32(0.0)
+            p = 0
+            for size in (8, 4, 2, 1):
+                while k - p >= size:
+                    if mode == 2 and size >= 4:
+                        block = (_reference_sum(a, i, w, j, p, size // 2, 2)
+                                 + _reference_sum(a, i, w, j, p + 1, size // 2, 2))
+                    else:
+                        block = _reference_sum(a, i, w, j, p, size, 1)
+                    total += block
+                    p += size
+                    if size < 8:
+                        break
+            out[i, j] = total
+    return out
+
+
+@njit(cache=True)
+def _tiled(a, w, mode, out):
+    if mode == 0:
+        _chains(a, False, w, out)
+    elif mode == 1:
+        _block_chains(a, False, w, out)
+    else:
+        _parity_chains(a, False, w, out)
+
+
+@njit(cache=True)
+def _tiled_agents(x, flat, agents, w0, m, j0, j1, mode, out):
+    if mode == 0:
+        _agent_chains(x, flat, agents, w0, m, j0, j1, out)
+    elif mode == 1:
+        _agent_block_chains(x, flat, agents, w0, m, j0, j1, out)
+    else:
+        _agent_parity_chains(x, flat, agents, w0, m, j0, j1, out)
+
+
+def check_tiles(seed: int = 0) -> tuple[int, int]:
+    """The tiled sums (`_sum_tiles`, with one weight matrix and with one per agent) against the
+    same sums one element at a time, on random data for many shapes and every mode; returns the
+    numbers of shapes tried and of shapes that differ. The order of the sums is the same, so
+    nothing may differ on any machine."""
+    rng = np.random.default_rng(seed)
+
+    def rand(*shape):
+        return (rng.standard_normal(shape) * rng.choice([0.01, 1.0, 30.0])).astype(np.float32)
+
+    tried = bad = 0
+    for n in (1, 2, 3, 5, 8, 9, 17, 33, 64):
+        for k in (1, 3, 4, 7, 8, 13, 16, 31, 64, 65):
+            for m in (1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 31, 33, 64):
+                a, w = rand(n, k), rand(k, m)
+                for mode in (0, 1, 2):
+                    out = np.full((n, m), np.nan, np.float32)
+                    _tiled(a, w, mode, out)
+                    tried += 1
+                    bad += not np.array_equal(out, _reference(a, w, mode))
+                agents = rng.permutation(n + 2)[:n].astype(np.int64)
+                flat = rand(n + 2, 3 + k * m)
+                j0 = int(rng.integers(0, m))
+                for mode in (0, 1, 2):
+                    out = np.full((n, m), np.nan, np.float32)
+                    _tiled_agents(a, flat, agents, 3, m, j0, m, mode, out)
+                    ref = np.stack([_reference(a[g:g + 1], flat[agents[g], 3:].reshape(k, m),
+                                               mode)[0] for g in range(n)])
+                    tried += 1
+                    bad += not (np.array_equal(out[:, j0:], ref[:, j0:])
+                                and np.isnan(out[:, :j0]).all())
+    return tried, bad
 
 
 def _check(seed: int = 0, rounds: int = 3) -> bool:
