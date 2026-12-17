@@ -1,5 +1,5 @@
-"""Yield models for GET-OPTIS: AquaCrop-OSPy itself, and the compiled crop model for many schedules
-at once, which continues seasons from stored states where schedules share their beginning."""
+"""The yield model of GET-OPTIS: the compiled crop model for many schedules at once, which continues
+seasons from stored states where schedules share their beginning."""
 
 from __future__ import annotations
 
@@ -7,74 +7,21 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
-import pandas as pd
 
 from ditrl.getoptis.cache import StateCache, find_nodes, load_states, store_states
 
 
-class AquaCropYields:
-    """AquaCrop-OSPy yields of one fixed schedule over several years, a `YieldModel`.
-
-    The defaults reproduce `librun_aquacrop/run_aquacrop.py`, which the MATLAB code calls with
-    `conf.startyear = 1982`, `conf.endyear = 2018` (Python's range, so 1982-2017): maize on sand at
-    Champion, Nebraska (AquaCrop's `champion_climate.txt`, with rain), sown on 1 May, simulated to
-    9 November, soil water at the wilting point at the start, schedule from 1 May (irrigation
-    method 3). Pass other weather, years or soil to evaluate the experiment's own sites.
-    """
-
-    def __init__(
-        self,
-        weather: pd.DataFrame | None = None,
-        years: Sequence[int] = range(1982, 2018),
-        soil: str = "Sand",
-        crop: str = "Maize",
-        start: str = "05/01",
-        end: str = "11/09",
-        initial_water: str = "PWP",
-    ) -> None:
-        import ditrl.crop  # noqa: F401  (prepares the fork's import)
-        from aquacrop.utils import get_filepath, prepare_weather
-
-        if weather is None:
-            weather = prepare_weather(get_filepath("champion_climate.txt"))
-        self.weather = weather
-        self.years, self.soil, self.crop = list(years), soil, crop
-        self.start, self.end, self.initial_water = start, end, initial_water
-
-    def __call__(self, depths_mm: np.ndarray) -> np.ndarray:
-        from aquacrop import AquaCropModel, Crop, InitialWaterContent, IrrigationManagement, Soil
-
-        yields = []
-        for year in self.years:
-            dates = pd.date_range(f"{year}/{self.start}", f"{year}/{self.end}")[: len(depths_mm)]
-            # Built as in run_aquacrop.py (object columns), so AquaCrop reads the same table.
-            schedule = pd.DataFrame([dates, depths_mm]).T
-            schedule.columns = ["Date", "Depth"]
-            model = AquaCropModel(
-                sim_start_time=f"{year}/{self.start}",
-                sim_end_time=f"{year}/{self.end}",
-                weather_df=self.weather,
-                soil=Soil(soil_type=self.soil),
-                crop=Crop(self.crop, planting_date=self.start),
-                initial_water_content=InitialWaterContent(
-                    wc_type="Prop", method="Layer", depth_layer=[1], value=[self.initial_water]
-                ),
-                irrigation_management=IrrigationManagement(irrigation_method=3, Schedule=schedule),
-            )
-            model.run_model(till_termination=True)
-            yields.append(model._outputs.final_stats["Dry yield (tonne/ha)"].to_numpy()[0])
-        return np.asarray(yields, dtype=float)
-
-
 class CompiledYields:
-    """The yields of `AquaCropYields`, from the compiled crop model (ditrl.crop.season), for
-    many schedules at once (`evaluate_many`).
+    """Yields of one fixed schedule over several years from the compiled crop model
+    (ditrl.crop.season), for many schedules at once (`evaluate_many`).
 
-    Same setup as AquaCropYields. The schedule is applied through irrigation method 5 with the
-    same per-event cap (`MaxIrr`, 25 mm by default) instead of method 3: both compute
-    min(MaxIrr, depth of the day). Every season starts from the model's initial state, before its
-    first day, so that the schedule applies from the first day on. The yields are identical to
-    AquaCropYields bit for bit on the same machine.
+    The defaults reproduce `librun_aquacrop/run_aquacrop.py`, which the MATLAB code calls: maize
+    on sand at Champion, Nebraska (AquaCrop's `champion_climate.txt`, with rain), sown on 1 May,
+    simulated to 9 November, 1982-2017, soil water at the wilting point at the start. The MATLAB
+    setup applies the schedule through AquaCrop's irrigation method 3; here it goes through method
+    5 with the same per-event cap (`MaxIrr`, 25 mm by default): both compute min(MaxIrr, depth of
+    the day). Every season starts from the model's initial state, before its first day, so that
+    the schedule applies from the first day on.
 
     Work that a schedule shares with one simulated before is not repeated: up to its first
     irrigated day every schedule follows the season without irrigation, whose state before each

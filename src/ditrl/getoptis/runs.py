@@ -8,14 +8,11 @@ replayed stream through the Python port; both give the same numbers.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
-from numba import set_num_threads
 
 from ditrl.getoptis import compiled as gc
 from ditrl.getoptis.algorithm import MatlabRandom, Result, Settings, get_optis
-from ditrl.getoptis.yields import CompiledYields
 
 YieldModel = Callable[[np.ndarray], np.ndarray]
 """Daily irrigation depths in mm for the season -> one yield per simulated year."""
@@ -118,23 +115,3 @@ def _run_many_compiled(model: YieldModel, settings: Sequence[Settings],
             gc.objectives(yields[at:at + len(slots)], settings[i].quantile, res[i], slots)
             at += len(slots)
     return results
-
-
-def _run_chunk(model_kwargs: dict, settings: list[Settings], seeds: list[int]) -> list[Result]:
-    """One worker of run_parallel: its own compiled model, its runs side by side, one thread."""
-    set_num_threads(1)
-    model = CompiledYields(**model_kwargs)
-    return run_many(model, settings, [MatlabRandom(s) for s in seeds])
-
-
-def run_parallel(model_kwargs: dict, settings: Sequence[Settings], seeds: Sequence[int],
-                 workers: int) -> list[Result]:
-    """run_many spread over `workers` processes, each with its own CompiledYields(**model_kwargs).
-    With many runs much of the time goes to the operators of the genetic algorithm, which this
-    spreads over the cores. Each run is still exactly `run` with its settings and seed."""
-    chunks = [c for c in np.array_split(np.arange(len(settings)), workers) if len(c)]
-    with ProcessPoolExecutor(len(chunks)) as pool:
-        futures = [pool.submit(_run_chunk, model_kwargs, [settings[i] for i in c],
-                               [int(seeds[i]) for i in c]) for c in chunks]
-        parts = [f.result() for f in futures]
-    return [r for part in parts for r in part]
