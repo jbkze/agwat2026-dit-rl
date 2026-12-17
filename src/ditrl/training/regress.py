@@ -1,8 +1,16 @@
 """Reference trainings of the batched trainer, and the check that a faster trainer reproduces them.
 
-`record` trains a few small groups that cover what the ablation varies (budget handling, reward, its weight, a penalty, a budget list, observation scaling, two environments per agent, a continuous action, agents that stop early) and stores everything a training produces: the blocks of the stopping rule, the learning curve, the test and validation seasons and the final parameters and optimizer state. `compare` trains the same groups with the current code and reports every value that is not identical. As with `ditrl golden`, equality is exact.
+`record` trains a few small groups that cover what the ablation varies (budget handling, reward, its
+weight, a penalty, a budget list, observation scaling, two environments per agent, a continuous
+action, agents that stop early) and stores everything a training produces: the blocks of the
+stopping rule, the learning curve, the test and validation seasons and the final parameters and
+optimizer state. `compare` trains the same groups with the current code and reports every value that
+is not identical. As with `ditrl golden`, equality is exact.
 
-The references hold for the machine that recorded them: the crop model and BLAS give the same bits on one machine only. They also hold for one math thread only, as the command line sets it (`OMP_NUM_THREADS` and the others = 1): BLAS and torch give other bits with more threads, so `record` and `compare` refuse to run otherwise.
+The references hold for the machine that recorded them: the crop model and BLAS give the same bits
+on one machine only. They also hold for one math thread only, as the command line sets it
+(`OMP_NUM_THREADS` and the others = 1): BLAS and torch give other bits with more threads, so
+`record` and `compare` refuse to run otherwise.
 """
 
 from __future__ import annotations
@@ -10,16 +18,15 @@ from __future__ import annotations
 import json
 import os
 import time
-from pathlib import Path
 
 import numpy as np
 
-from ditrl.training.ppo import PPOConfig
-from ditrl.training.train import AgentJob, Group, train_group
 from ditrl.crop.season import StartStates
-from ditrl.training.observations import resolve
 from ditrl.paths import REPO
 from ditrl.plan import Plan
+from ditrl.training.observations import resolve
+from ditrl.training.ppo import PPOConfig
+from ditrl.training.train import AgentJob, Group, train_group
 
 DIR = REPO / "data" / "regress"
 DEPTHS = [0, 1, 2, 3, 5, 8, 13, 21, 34]
@@ -27,6 +34,7 @@ DEPTHS = [0, 1, 2, 3, 5, 8, 13, 21, 34]
 # without progress
 TRAINING = {"block_steps": 1024, "tolerance": 0.0, "patience": 2, "min_steps": 2048,
             "max_steps": 10240}
+THREAD_VARIABLES = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
 
 
 def _groups(plan: Plan) -> dict:
@@ -60,9 +68,6 @@ def _groups(plan: Plan) -> dict:
         "tunis_continuous": (tunis, Group(resolve("DRL1"), 5, PPOConfig(), TRAINING, 2048,
                                           max_depth=34.0), continuous_jobs),
     }
-
-
-THREAD_VARIABLES = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
 
 
 def _check_threads() -> None:
@@ -113,6 +118,7 @@ def record(plan: Plan) -> None:
 
 
 def _differences(a, b, path="") -> list[str]:
+    """Where two JSON values differ, as one line per difference."""
     if isinstance(a, dict) and isinstance(b, dict):
         if a.keys() != b.keys():
             return [f"{path}: keys {sorted(a)} against {sorted(b)}"]

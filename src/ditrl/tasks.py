@@ -24,7 +24,8 @@ import numpy as np
 from ditrl import rules
 from ditrl.oracle import pymoo_ga
 from ditrl.training import sb3
-from ditrl.training.env import EnvSpec, IrrigationEnv
+from ditrl.training.env import IrrigationEnv
+from ditrl.training.spec import EnvSpec
 from ditrl.plan import Job, Plan
 from ditrl.store import Store, read_csv, read_json, write_csv, write_json
 

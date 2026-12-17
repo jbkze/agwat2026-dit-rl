@@ -1,13 +1,33 @@
-"""Matrix products that give the bits of numba's np.dot on float32, without calling BLAS.
+"""Matrix products of the PPO networks in a fixed summation order, without calling BLAS.
 
-numba's np.dot of two matrices calls OpenBLAS (scipy's build, here with the SkylakeX kernels): sgemm when both dimensions of the result exceed 1, sgemv for a matrix times a vector given as an (n, 1) or (1, k) matrix, and sdot when both are 1. For the small matrices of the PPO networks each call costs more in packing, dispatch and the allocated result than in arithmetic. The functions here write into a given array and repeat the summation order of the kernel that BLAS runs:
+For the small matrices of the networks a BLAS call costs more in packing, dispatch and the
+allocated result than in arithmetic. The functions here write into a given array and sum in the
+order of the kernel that numba's np.dot on float32 runs in OpenBLAS with its SkylakeX kernels
+(scipy's build on an x86 processor with AVX-512, where the trainer was written): sgemm when both
+dimensions of the result exceed 1, sgemv for a matrix times a vector given as an (n, 1) or (1, k)
+matrix, and sdot when both are 1.
 
-- sgemm (both result dimensions > 1): every element is one fused multiply-add chain over k from zero, `acc = fma(a[i, p], b[p, j], acc)` (`matmul`, `matmul_tn`). This holds for the shapes of the networks but not for all: with 32 or more terms, x @ w differs when the columns of the result leave a remainder of 1 to 8 modulo 16 (the 8-wide tail of the small-matrix kernel), and d @ w.T differs for results of at most 1,200 elements (the small-matrix kernel for a transposed left operand). Those shapes go to np.dot.
-- sgemv "n" (y[m] = x[k] @ w[k, m], `gemv_n`): with at most 48 terms (and not 4) one chain per element; otherwise blocks of 8 terms (then 4, 2, 1), each summed from zero and then added to y, with the first rows (m & 4, m & 8) summing even and odd terms apart, and the last m & 3 rows one chain each.
-- sgemv "t" (y[n] = h[n, k] @ w[k], `gemv_t`): per output an 8-lane (4-lane for the last n & 3 outputs) accumulator over the terms, reduced pairwise at the end.
+- sgemm (both result dimensions > 1): every element is one fused multiply-add chain over k from
+  zero, `acc = fma(a[i, p], b[p, j], acc)` (`matmul`, `matmul_tn`). This holds for the shapes of the
+  networks but not for all: with 32 or more terms, x @ w differs when the columns of the result
+  leave a remainder of 1 to 8 modulo 16 (the 8-wide tail of the small-matrix kernel), and d @ w.T
+  differs for results of at most 1,200 elements (the small-matrix kernel for a transposed left
+  operand). Those shapes go to np.dot.
+- sgemv "n" (y[m] = x[k] @ w[k, m], `gemv_n`): with at most 48 terms (and not 4) one chain per
+  element; otherwise blocks of 8 terms (then 4, 2, 1), each summed from zero and then added to y,
+  with the first rows (m & 4, m & 8) summing even and odd terms apart, and the last m & 3 rows one
+  chain each.
+- sgemv "t" (y[n] = h[n, k] @ w[k], `gemv_t`): per output an 8-lane (4-lane for the last n & 3
+  outputs) accumulator over the terms, reduced pairwise at the end.
 - sdot (`sdot`): four 16-lane accumulators for 64 terms, reduced in a fixed tree.
 
-`dot`, `dot_tn` and `dot_nt` choose as numba does and fall back to np.dot (into the given array, still without allocating) for shapes whose kernel is not reproduced. `python -m ditrl.training.kernels.blas` compares every function with np.dot on random data; the bits hold for this machine's BLAS, which `ditrl batch regress compare` checks as a whole.
+These orders define the trainer's numbers on every machine. `dot`, `dot_tn` and `dot_nt` choose the
+kernel as numba's np.dot does and call np.dot itself (into the given array, still without
+allocating) for the shapes whose order is not reproduced, so for those the machine's BLAS decides
+the bits. Another BLAS (the Apple M3, other x86 kernels) sums in other orders, so there many shapes
+differ from np.dot in the last bits, which is expected; `ditrl batch regress compare` checks the
+trainer's bits per machine. `python -m ditrl.training.kernels.blas` compares every function with
+np.dot on random data, which agrees only with OpenBLAS's SkylakeX kernels.
 """
 
 from __future__ import annotations
@@ -20,14 +40,14 @@ from numba.core.imputils import impl_ret_borrowed
 from numba.extending import intrinsic
 from numba.np.arrayobj import populate_array
 
-LANES = 16   # floats per vector of the kernel (one AVX-512 register)
+LANES = 16   # floats per vector of OpenBLAS's SkylakeX kernels (one AVX-512 register)
 
 
 @intrinsic
 def view2d(typingctx, buf, at, rows, cols):
     """buf.reshape(-1)[at:at + rows * cols].reshape(rows, cols) for a C-contiguous array, without
-    bounds checks. numba's reshape calls a C helper (about 20 ns), which matters for the many small views
-    of the update and of act_agent; this view only fills in the array structure."""
+    bounds checks. numba's reshape calls a C helper (about 20 ns), which matters for the many
+    small views of the update and of act_agent; this view only fills in the array structure."""
     if not (isinstance(buf, types.Array) and buf.layout == "C"
             and all(isinstance(t, types.Integer) for t in (at, rows, cols))):
         return None
@@ -113,8 +133,8 @@ def _chains_codegen(mode):
                 bp = builder.gep(b_data, [builder.add(builder.mul(p, b_strides[0]), col)])
                 w = builder.call(load_m, [builder.bitcast(bp, vptr), align, mask, zero])
                 for q in range(r):
-                    ap = builder.gep(a_data, [builder.add(builder.mul(builder.add(i0, const(q)), sa_i),
-                                                          builder.mul(p, sa_p))])
+                    row = builder.mul(builder.add(i0, const(q)), sa_i)
+                    ap = builder.gep(a_data, [builder.add(row, builder.mul(p, sa_p))])
                     x = builder.load(builder.bitcast(ap, f32.as_pointer()))
                     builder.store(builder.call(fma_v, [splat(x, f32), w, builder.load(into[q])]),
                                   into[q])
@@ -313,8 +333,8 @@ def _agent_chains_codegen(mode):
                     p = builder.add(p0, builder.mul(loop.index, const(step)))
                     at = builder.add(builder.mul(builder.mul(p, m), four), col)
                     for q in range(r):
-                        w = builder.call(load_m, [builder.bitcast(builder.gep(bases[q], [at]), vptr),
-                                                  align, mask, zero])
+                        wp = builder.bitcast(builder.gep(bases[q], [at]), vptr)
+                        w = builder.call(load_m, [wp, align, mask, zero])
                         xp = builder.gep(x_data, [builder.add(builder.mul(builder.add(i0, const(q)),
                                                                           x_row),
                                                               builder.mul(p, four))])
@@ -411,10 +431,10 @@ def _agent_parity_chains(typingctx, x, flat, agents, w0, m, j0, j1, out):
 
 @njit(cache=True)
 def gemv_agents(x, flat, agents, w0, m, out, xs, ys):
-    """out[g, :m] = np.dot(x[g:g + 1], W_g) for every row g of x[G, k], with the bits of numba's
-    BLAS call, W_g the k x m matrix at flat[agents[g], w0:]. The agents run side by side where
-    gemv_n's order is reproduced, else one at a time through `dot` (xs and ys, of at least k and m
-    floats, are space for that)."""
+    """out[g, :m] = x[g:g + 1] @ W_g for every row g of x[G, k], with the bits of `dot` on that row
+    alone, W_g the k x m matrix at flat[agents[g], w0:]. The agents run side by side where gemv_n's
+    order is reproduced, else one at a time through `dot` (xs and ys, of at least k and m floats,
+    are space for that)."""
     G, k = x.shape
     if m > 1 and k <= 48 and k != 4 and m <= 16384:
         _agent_chains(x, flat, agents, w0, m, 0, m, out)
@@ -541,7 +561,7 @@ def sdot(x, w):
 
 @njit(cache=True)
 def dot(x, w, out):
-    """out[n, m] = np.dot(x[n, k], w[k, m]) with the bits of numba's BLAS call."""
+    """out[n, m] = x[n, k] @ w[k, m] in the order of OpenBLAS's kernel for the shape."""
     n, k = x.shape
     m = w.shape[1]
     if n > 1 and m > 1:
@@ -563,7 +583,7 @@ def dot(x, w, out):
 
 @njit(cache=True)
 def dot_tn(a, d, out):
-    """out[k, m] = np.dot(a[n, k].T, d[n, m]) with the bits of numba's BLAS call."""
+    """out[k, m] = a[n, k].T @ d[n, m] in the order of OpenBLAS's kernel for the shape."""
     n, k = a.shape
     m = d.shape[1]
     if k > 1 and m > 1 and n * k * m <= 1_000_000:
@@ -649,8 +669,8 @@ def _transpose(typingctx, w, wt):
                 rows = out
             for q in range(LANES):   # row c0 + q of wt, columns r0 ..
                 c = builder.add(c0, const(q))
-                p = builder.bitcast(builder.gep(dst.data, [builder.add(builder.mul(c, ld_dst), r0)]),
-                                    vptr)
+                at = builder.add(builder.mul(c, ld_dst), r0)
+                p = builder.bitcast(builder.gep(dst.data, [at]), vptr)
                 if cols_in_dst is None:
                     builder.store(rows[q], p, align=4)
                 else:
@@ -677,8 +697,8 @@ def _transpose(typingctx, w, wt):
 
 @njit(cache=True)
 def dot_nt(d, w, wt, out):
-    """out[n, m] = np.dot(d[n, k], w[m, k].T) with the bits of numba's BLAS call; wt[k, m] is
-    space for w.T."""
+    """out[n, m] = d[n, k] @ w[m, k].T in the order of OpenBLAS's kernel for the shape; wt[k, m]
+    is space for w.T."""
     n, k = d.shape
     m = w.shape[0]
     if n > 1 and m > 1 and k <= 256 and (k < 32 or n * m > 1200):
@@ -690,7 +710,8 @@ def dot_nt(d, w, wt, out):
 
 def _check(seed: int = 0, rounds: int = 3) -> bool:
     """Every function against np.dot on random data, for the shapes of the PPO networks and many
-    others; prints the shapes that differ."""
+    others; prints the shapes that differ. None differ only where numba's BLAS is OpenBLAS with
+    the SkylakeX kernels."""
     rng = np.random.default_rng(seed)
 
     @njit

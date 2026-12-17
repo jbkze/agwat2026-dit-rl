@@ -1,2 +1,5 @@
-"""Numerical kernels of the batched PPO trainer: matrix products, float32 math that gives the C
-library's bits, the fused network passes and the OpenCL update."""
+"""The compiled numerics of the batched PPO trainer.
+
+    fused         network passes, PPO update and actions of ppo.Agents
+    blas          matrix products in a fixed summation order, without calling BLAS
+"""

@@ -1,8 +1,19 @@
 """The steps of a rollout as one compiled loop.
 
-`collect` does for many steps what the step loop of ditrl.training.train did in Python: action masks, the policy's actions (ditrl.training.kernels.fused.act_agent, with random numbers drawn from the agents' generator in the order numpy draws them), the environment step (ditrl.training.batch_env.env_step), the rollout buffers, and the stopping rule of every agent.
+`collect` runs the steps of a rollout for every agent of a group: the action masks, the policy's
+actions (ditrl.training.kernels.fused, with random numbers drawn from the agents' generator in the
+order numpy draws them), the environment step (ditrl.training.batch_env.env_step), the rollout
+buffers, and the stopping rule of every agent. It returns to Python only when the rollout is
+complete, when a learning-curve evaluation is due, or when a masked depth was proposed.
 
-Within a rollout the weights do not change, and the observation of a season follows from its node in BatchEnv's tree of season beginnings and its budget. So with one environment per agent the policy's outputs (logits or mean, their log-sum-exp, the value) are kept per agent, node and budget until the next update, and a state that comes again skips the forward pass; the action is still drawn with this step's random number. The agents whose outputs are not kept go through the forward pass together (ditrl.training.kernels.fused.policy_rows), so that the processor overlaps their chains of dependent operations. (With several environments per agent the products of a forward pass depend on how many rows it has, so there every step computes them.) It returns to Python only when the rollout is complete, when a learning-curve evaluation is due, or when a masked depth was proposed. `ditrl batch regress compare` checks that training gives the same bits as the Python loop did.
+Within a rollout the weights do not change, and the observation of a season follows from its node
+in BatchEnv's tree of season beginnings and its budget. So with one environment per agent the
+policy's outputs (logits or mean, their log-sum-exp, the value) are kept per agent, node and budget
+until the next update, and a state that comes again skips the forward pass; the action is still
+drawn with this step's random number. The agents whose outputs are not kept go through the forward
+pass together (fused.policy_rows), so that the processor overlaps their chains of dependent
+operations. With several environments per agent the products of a forward pass depend on how many
+rows it has, so there every step computes them (fused.act_agent).
 """
 
 from __future__ import annotations
@@ -10,32 +21,33 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
-from ditrl.training.batch_env import BUDGET_TOLERANCE_MM, MASK, env_step
-from ditrl.training.kernels.fused import act_agent, policy_rows, sample_row
 from ditrl.crop.pyfloat import numpy_sum
+from ditrl.training.batch_env import MASK, env_step
+from ditrl.training.kernels.fused import act_agent, policy_rows, sample_row
+from ditrl.training.spec import BUDGET_TOLERANCE_MM
 
 DONE, EVALUATE, MASKED = 0, 1, 2
 
 
 @njit(cache=True)
 def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale, n_blocks,
-            yields, n_yields, events, n_events,
-            pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, continuous, agent_rng,
-            depths, max_depth, env_rng, env_args,
-            buf_obs, buf_actions_d, buf_actions_c, buf_logp, buf_values, buf_rewards, buf_dones,
-            buf_masks, obs_now, node, tree_count, act_tree, act_out, act_lse, act_value,
-            act_count):
+            yields, n_yields, events, n_events, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes,
+            vf_offsets, continuous, agent_rng, depths, max_depth, env_rng, env_args, budget, used,
+            constraint, finished, env_obs, node, tree_count, buf_obs, buf_actions_d, buf_actions_c,
+            buf_logp, buf_values, buf_rewards, buf_dones, buf_masks, obs_now, act_tree, act_out,
+            act_lse, act_value, act_count):
     """Steps t_start .. n_steps-1 of a rollout. Returns (status, next step, steps so far).
 
     `rule` is (block_steps, tolerance, patience, min_steps). A block of the stopping rule is
     written to events[k] as (agent, step, seasons, mean, best, stopped); obs_now[S, n_obs] is the
-    observation before the next step and is updated."""
+    observation before the next step and is updated. env_args are BatchEnv.compiled_args();
+    budget, used, constraint, finished, env_obs, node and tree_count are the BatchEnv arrays of
+    those names (finished: batch.finished, env_obs: obs) that env_step changes."""
     block_steps, tolerance, patience, min_steps = rule
     n_agents = pi.shape[0]
     n = n_agents * envs
     n_obs = obs_now.shape[1]
     n_act = depths.shape[0] if not continuous else 1
-    budget, used, constraint, finished = env_args[0], env_args[1], env_args[2], env_args[24]
     obs3 = np.empty((n_agents, envs, n_obs), np.float32)
     masks = np.zeros((n_agents, envs, max(n_act, 1)), np.bool_)
     uniforms = np.empty((n_agents, envs), np.float32)
@@ -69,12 +81,12 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
         for b in range(n):
             a, e = b // envs, b % envs
             obs3[a, e, :] = obs_now[b, :]
-            if not continuous:   # as ditrl.training.sb3: only the "mask" constraint masks the policy
+            if not continuous:   # as in sb3: only the "mask" constraint masks the policy
                 masked = constraint[b] == MASK
                 for j in range(n_act):
                     masks[a, e, j] = (not masked
                                       or depths[j] <= budget[b] - used[b] + BUDGET_TOLERANCE_MM)
-        # the random numbers of FusedAgents.act: uniforms[A, E], then normals[A, E, n_act]
+        # the random numbers of ppo.Agents.act: uniforms[A, E], then normals[A, E, n_act]
         for a in range(n_agents):
             for e in range(envs):
                 uniforms[a, e] = agent_rng.random(dtype=np.float32)
@@ -97,10 +109,7 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
                 slot = -1
                 if node[a] >= 0 and key in act_tree:
                     slot = act_tree[key]
-                act_count[3] += 1
-                if slot >= 0:
-                    act_count[2] += 1
-                else:
+                if slot < 0:
                     todo[n_todo] = a
                     n_todo += 1
                 slot_of[a] = slot
@@ -127,7 +136,8 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
                 if slot >= 0:
                     row, lse, value = act_out[slot], act_lse[slot], act_value[slot]
                 else:
-                    row, lse, value = rows_out[-1 - slot], rows_lse[-1 - slot], rows_value[-1 - slot]
+                    i = -1 - slot
+                    row, lse, value = rows_out[i], rows_lse[i], rows_value[i]
                 sample_row(a, row, lse, value, log_std, masks, not continuous, continuous,
                            uniforms, normals, actions_d, actions_c, logp, values)
         else:
@@ -159,7 +169,7 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
             a, e = b // envs, b % envs
             buf_rewards[t, a, e] = np.float32(reward[b])
             buf_dones[t, a, e] = np.float32(1.0) if done[b] else np.float32(0.0)
-        obs_now[:, :] = env_args[-1]
+        obs_now[:, :] = env_obs
         steps += envs
         for b in range(n):
             if done[b]:
