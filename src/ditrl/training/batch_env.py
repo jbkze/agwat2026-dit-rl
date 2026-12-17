@@ -291,9 +291,8 @@ class BatchEnv:
                 self.dense_weight, np.array(self.prices, np.float64), self.auto_reset, self.pool,
                 self.pool_size, self.budget_pool, self.budget_pool_size, self.year,
                 self.year_of_row, dst, src, self.interval, b.state, b.crop, b.weather,
-                b.in_window, b.harvest_today, b.last_day, b.t_now, b.finished, b.prof, b.soil,
-                b.field_season, b.field_fallow, b.irr, b.co2, b.evap_time_steps, b.water_storage,
-                b.water_flux, b.crop_growth, b.water_stress, b.final, b.rz_cache,
+                b.in_window, b.harvest_today, b.last_day, b.t_now, b.finished, b.site, b.co2,
+                b.water_storage, b.water_flux, b.crop_growth, b.water_stress, b.final, b.scratch,
                 self.cache_size, self.n_roots, self.node, self.tree, self.tree_count,
                 self.tree_slot, self.tree_state, self.tree_flux, self.tree_t_now, self.tree_finished,
                 self.tree_final, b.state.view(np.uint8).reshape(self.n, -1), b.water_flux[:, 0],
@@ -314,10 +313,9 @@ def _copy(dst, src):
 def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dense_weight, prices,
              auto_reset, pool, pool_size, budget_pool, budget_pool_size, year, year_of_row,
              dst_rows, src_rows, interval, state, crop, weather, in_window, harvest_today,
-             last_day, t_now, finished, prof, soil, field_season, field_fallow, irr, co2,
-             evap_time_steps, water_storage, water_flux, crop_growth, water_stress, final,
-             rz_cache, cache_size, n_roots, node, tree, tree_count, tree_slot, tree_state,
-             tree_flux,
+             last_day, t_now, finished, site, co2, water_storage, water_flux, crop_growth,
+             water_stress, final, scratch, cache_size, n_roots, node, tree, tree_count, tree_slot,
+             tree_state, tree_flux,
              tree_t_now, tree_finished, tree_final, state_bytes, flux_now, day_of_month, month,
              codes, scale_mean, scale_std, scaled, obs,
              reward, done, ended_year, ended_yield, ended_irrigation, ended_dead):
@@ -372,9 +370,8 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
             node[b] = child
         else:
             advance_season(b, state, crop, weather, in_window, harvest_today, last_day, t_now,
-                           finished, applied, interval, prof, soil, field_season, field_fallow,
-                           irr, co2, evap_time_steps, False, water_storage, water_flux,
-                           crop_growth, water_stress, final, rz_cache)
+                           finished, applied, interval, site, co2, False, water_storage,
+                           water_flux, crop_growth, water_stress, final, scratch)
             if cached and child >= 0:   # seen before: store the state
                 new = tree_count[1]
                 if new < cache_size:

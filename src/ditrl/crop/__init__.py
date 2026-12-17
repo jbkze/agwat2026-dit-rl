@@ -1,7 +1,9 @@
 """The AquaCrop crop model of this study.
 
-    processes/   the daily processes, compiled ports of the fork's solver functions
     season.py    the compiled daily step over a batch of seasons (StartStates, SeasonBatch)
+    processes/   the daily processes of the step, compiled ports of the fork's solver functions
+    records.py   the records of a batch (site, crop, state, scratch), read from started models
+    pyfloat.py   CPython's and numpy's float arithmetic where numba's differs
     fork.py      everything that touches the AquaCrop-OSPy fork (setup, whole seasons)
     golden.py    reference seasons of the fork and the exact comparison against them
     speed.py     seasons per second, fork against compiled step

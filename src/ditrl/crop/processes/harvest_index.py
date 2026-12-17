@@ -1,65 +1,95 @@
-"""Daily build-up of the harvest index, compiled: a line-by-line port of
-`aquacrop.solution.harvest_index` (fork 818b781) and of the helpers it calls,
-`temperature_stress`, `HIadj_pre_anthesis`, `HIadj_pollination` and `HIadj_post_anthesis`.
+"""Harvest index: the reference harvest index of the day, and its adjustment for water stress
+before and after anthesis and for failed pollination under water or temperature stress. Ports of
+`aquacrop.solution.HIref_current_day` and `aquacrop.solution.harvest_index`, with the helpers
+`temperature_stress`, `HIadj_pre_anthesis`, `HIadj_pollination` and `HIadj_post_anthesis`, for a
+fruit or grain crop.
 
-The soil profile enters as the fork's named tuple, because the fork's compiled `root_zone_water`
-takes it that way. Crop parameters and the model state enter as plain numbers, and the stress
-coefficients that the fork passes around as named tuples are passed as single numbers. Division
-follows numpy's rules, because the fork divides numpy floats here. Every arithmetic operation keeps
-the order of the fork, because the results must match it bit for bit.
-
-The fork computes the water and temperature stress every day of the season. The port computes
-them only on the days that use them, the days after the start of yield formation, which gives the
-same results, because computing them changes no other value. On all other days the port skips the
-root zone water and the stress coefficients.
+The stress coefficients that the fork passes around as named tuples are passed as single numbers.
+Division follows numpy's rules, because the fork divides numpy floats here. The fork computes the
+water and temperature stress every day of the season; the port computes them only on the days
+that use them, which gives the same results, because computing them changes no other value.
 """
 
 import numpy as np
-from ditrl.crop.processes.root_zone_water import STATIC, root_zone_dynamic
-from numba import b1, f8, i8, njit
+from numba import njit
 
-from ditrl.crop.processes.transpiration import PROFILE_TUPLE
+from ditrl.crop.processes.root_zone import stress_depletion
 from ditrl.crop.processes.water_stress import water_stress
 
 
-@njit((i8, f8, f8, f8, i8, f8, f8, f8, f8), cache=True, error_model="numpy")
-def _temperature_stress(pol_heat_stress, tmax_lo, tmax_up, fshape_b, pol_cold_stress, tmin_up,
-                        tmin_lo, temp_max, temp_min):
-    """Heat and cold stress coefficients for pollination on the day."""
+@njit(cache=True)
+def reference_harvest_index(s, c, growing_season):
+    """The reference harvest index (without stress), whether yield formation has started and the
+    share of the lag phase that has passed (%), into the state."""
+    if not growing_season:
+        s.hi_ref = 0.0
+        return
+    hi0 = c.HI0
+    hi_ini = c.HIini
+    t_lin_switch = c.tLinSwitch
+    s.yield_form = s.dap - s.delayed_cds > c.HIstartCD
+    hit = s.dap - s.delayed_cds - c.HIstartCD - 1
+    if hit <= 0:
+        s.hi_ref = 0.0
+        s.pct_lag_phase = 0.0
+        return
+    # logistic build-up until the switch to linear growth
+    if hit < t_lin_switch:
+        s.pct_lag_phase = 100 * (hit / t_lin_switch)
+        hi_ref = (hi_ini * hi0) / (hi_ini + (hi0 - hi_ini) * np.exp(-c.HIGC * hit))
+    else:
+        s.pct_lag_phase = 100.0
+        hi_ref = (hi_ini * hi0) / (hi_ini + (hi0 - hi_ini) * np.exp(-c.HIGC * t_lin_switch))
+        hi_ref = hi_ref + (c.dHILinear * (hit - t_lin_switch))
+    # limit and round off
+    if hi_ref > hi0:
+        hi_ref = hi0
+    elif hi_ref <= (hi_ini + 0.004):
+        hi_ref = 0.0
+    elif (hi0 - hi_ref) < 0.004:
+        hi_ref = hi0
+    # inadequate photosynthesis; the changed HIfinal is not kept, as in the fork
+    hi_final = s.HIfinal
+    cc = s.canopy_cover
+    if ((hi_final == hi0) and (hit <= c.YldFormCD) and (cc <= 0.05) and (s.ccx_w > 0)
+            and (cc < s.ccx_w)):
+        hi_final = hi_ref
+    if hi_ref > hi_final:
+        hi_ref = hi_final
+    s.hi_ref = hi_ref
+
+
+@njit(cache=True, error_model="numpy")
+def _temperature_stress(c, temp_max, temp_min):
+    """Heat and cold stress coefficients of pollination on the day."""
     ks_pol_up = 1
     ks_pol_lo = 0.001
-    if pol_heat_stress == 0:
-        kst_pol_h = 1.0
-    elif pol_heat_stress == 1:
-        if temp_max <= tmax_lo:
+    kst_pol_h = 1.0
+    if c.PolHeatStress == 1:
+        if temp_max <= c.Tmax_lo:
             kst_pol_h = 1.0
-        elif temp_max >= tmax_up:
+        elif temp_max >= c.Tmax_up:
             kst_pol_h = 0.0
         else:
-            t_rel = (temp_max - tmax_lo) / (tmax_up - tmax_lo)
+            t_rel = (temp_max - c.Tmax_lo) / (c.Tmax_up - c.Tmax_lo)
             kst_pol_h = (ks_pol_up * ks_pol_lo) / (
-                ks_pol_lo + (ks_pol_up - ks_pol_lo) * np.exp(-fshape_b * (1 - t_rel))
+                ks_pol_lo + (ks_pol_up - ks_pol_lo) * np.exp(-c.fshape_b * (1 - t_rel))
             )
-    else:
-        raise ValueError("PolHeatStress must be 0 or 1")
-    if pol_cold_stress == 0:
-        kst_pol_c = 1.0
-    elif pol_cold_stress == 1:
-        if temp_min >= tmin_up:
+    kst_pol_c = 1.0
+    if c.PolColdStress == 1:
+        if temp_min >= c.Tmin_up:
             kst_pol_c = 1.0
-        elif temp_min <= tmin_lo:
+        elif temp_min <= c.Tmin_lo:
             kst_pol_c = 0.0
         else:
-            t_rel = (tmin_up - temp_min) / (tmin_up - tmin_lo)
+            t_rel = (c.Tmin_up - temp_min) / (c.Tmin_up - c.Tmin_lo)
             kst_pol_c = (ks_pol_up * ks_pol_lo) / (
-                ks_pol_lo + (ks_pol_up - ks_pol_lo) * np.exp(-fshape_b * (1 - t_rel))
+                ks_pol_lo + (ks_pol_up - ks_pol_lo) * np.exp(-c.fshape_b * (1 - t_rel))
             )
-    else:
-        raise ValueError("PolColdStress must be 0 or 1")
     return kst_pol_h, kst_pol_c
 
 
-@njit((f8, f8, f8, f8), cache=True, error_model="numpy")
+@njit(cache=True, error_model="numpy")
 def _hi_adj_pre_anthesis(biomass, biomass_ns, cc, dhi_pre):
     """Adjustment of the harvest index for water stress before anthesis."""
     if dhi_pre > 0:
@@ -87,40 +117,30 @@ def _hi_adj_pre_anthesis(biomass, biomass_ns, cc, dhi_pre):
     return f_pre
 
 
-@njit((f8, f8, f8, f8, f8, f8, f8, f8, f8), cache=True, error_model="numpy")
+@njit(cache=True, error_model="numpy")
+def _flowered(t, flowering_cd):
+    """Share of the flowers open after t days of flowering, as AquaCrop's flowering curve."""
+    if t == 0:
+        return 0.0
+    t_pct = 100 * (t / flowering_cd)
+    if t_pct > 100:
+        t_pct = 100.0
+    f = 0.00558 * np.exp(0.63 * np.log(t_pct)) - (0.000969 * t_pct) - 0.00383
+    if f < 0:
+        f = 0.0
+    return f
+
+
+@njit(cache=True, error_model="numpy")
 def _hi_adj_pollination(cc, f_pol, flowering_cd, cc_min, exc, ksw_pol, kst_pol_c, kst_pol_h, hit):
-    """Adjustment of the harvest index for failed pollination under water or temperature stress."""
-    frac_flow = 0.0
-    if hit == 0:
+    """Adjustment of the harvest index for failed pollination under water or temperature stress,
+    on day `hit` > 0 of yield formation."""
+    f1 = _flowered(hit - 1, flowering_cd)
+    f2 = _flowered(hit, flowering_cd)
+    if abs(f1 - f2) < 0.0000001:
         frac_flow = 0.0
-    elif hit > 0:
-        t1 = hit - 1
-        if t1 == 0:
-            f1 = 0.0
-        else:
-            t1_pct = 100 * (t1 / flowering_cd)
-            if t1_pct > 100:
-                t1_pct = 100.0
-            f1 = 0.00558 * np.exp(0.63 * np.log(t1_pct)) - (0.000969 * t1_pct) - 0.00383
-        if f1 < 0:
-            f1 = 0.0
-        t2 = hit
-        if t2 == 0:
-            f2 = 0.0
-        else:
-            t2_pct = 100 * (t2 / flowering_cd)
-            if t2_pct > 100:
-                t2_pct = 100.0
-            f2 = 0.00558 * np.exp(0.63 * np.log(t2_pct)) - (0.000969 * t2_pct) - 0.00383
-        if f2 < 0:
-            f2 = 0.0
-        if abs(f1 - f2) < 0.0000001:
-            f = 0.0
-        else:
-            f = 100 * ((f1 + f2) / 2) / flowering_cd
-        frac_flow = f
     else:
-        raise ValueError("HIadj_pollination needs HIt >= 0")
+        frac_flow = 100 * ((f1 + f2) / 2) / flowering_cd
     if cc < cc_min:
         d_f_pol = 0.0
     else:
@@ -132,8 +152,7 @@ def _hi_adj_pollination(cc, f_pol, flowering_cd, cc_min, exc, ksw_pol, kst_pol_c
     return f_pol
 
 
-@njit((i8, f8, f8, i8, f8, f8, f8, f8, i8, f8, f8, f8, f8, f8, f8, f8),
-      cache=True, error_model="numpy")
+@njit(cache=True, error_model="numpy")
 def _hi_adj_post_anthesis(delayed_cds, s_cor1, s_cor2, dap_in, f_pre, cc, fpost_upp, fpost_dwn,
                           canopy_dev_end_cd, hi_start_cd, a_hi, b_hi, yld_form_cd, hi_end_cd,
                           ksw_exp, ksw_sto):
@@ -192,104 +211,50 @@ def _hi_adj_post_anthesis(delayed_cds, s_cor1, s_cor2, dap_in, f_pre, cc, fpost_
     return s_cor1, s_cor2, fpost_upp, fpost_dwn, f_post
 
 
-SIGNATURE = (
-    PROFILE_TUPLE, f8,                              # soil: profile, topsoil depth
-    f8, f8, f8[:], f8[:], f8, f8, f8[:],            # crop: Zmin, Aer, p_up, p_lo, ETadj, beta,
-                                                    #   fshape_w
-    f8[:], f8[:], f8[:],                            # crop: their stress_constants
-    i8, f8, f8, f8, i8, f8, f8,                     # crop: PolHeatStress, Tmax_lo, Tmax_up,
-                                                    #   fshape_b, PolColdStress, Tmin_up, Tmin_lo
-    f8, i8, f8, f8, f8, f8, f8, f8,                 # crop: HIstartCD, CropType, dHI_pre,
-                                                    #   FloweringCD, CCmin, exc, HI0, dHI0
-    i8, f8, f8, f8, f8,                             # crop: CanopyDevEndCD, a_HI, b_HI, YldFormCD,
-                                                    #   HIendCD
-    f8, f8[:], f8, f8, i8, i8, b1, f8, f8, f8,      # state: z_root, th, t_early_sen, hi_ref, dap,
-                                                    #   delayed_cds, yield_form, biomass,
-                                                    #   biomass_ns, canopy_cover
-    f8, f8, b1, f8, f8, f8, f8, f8, f8, f8,         # state: harvest_index, harvest_index_adj,
-                                                    #   pre_adj, f_pre, f_pol, s_cor1, s_cor2,
-                                                    #   fpost_upp, fpost_dwn, f_post
-    f8, f8, f8, b1,                                 # et0, temp_max, temp_min, growing season
-    STATIC,                                         # root zone of the day (root_zone_static)
-)
-
-
-@njit(SIGNATURE, cache=True, error_model="numpy")
-def harvest_index(
-    prof, z_top,
-    zmin, aer, p_up, p_lo, et_adj, beta_crop, fshape_w,
-    log_p_up, log_p_lo, exp_fshape_w,
-    pol_heat_stress, tmax_lo, tmax_up, fshape_b, pol_cold_stress, tmin_up, tmin_lo,
-    hi_start_cd, crop_type, dhi_pre, flowering_cd, cc_min, exc, hi0, dhi0,
-    canopy_dev_end_cd, a_hi, b_hi, yld_form_cd, hi_end_cd,
-    z_root, th, t_early_sen, hi_ref, dap, delayed_cds, yield_form, biomass, biomass_ns, cc,
-    hi, hi_adj, pre_adj, f_pre, f_pol, s_cor1, s_cor2, fpost_upp, fpost_dwn, f_post,
-    et0, temp_max, temp_min, growing_season, rzs,
-):
-    """Harvest index of the day. Returns pre_adj, f_pre, f_pol, s_cor1, s_cor2, fpost_upp,
-    fpost_dwn, f_post, harvest_index and harvest_index_adj, as the fork leaves them in the state."""
-    init_hi = hi
-    init_hi_adj = hi_adj
-    init_pre_adj = pre_adj
-
-    if growing_season == True:  # noqa: E712
-        hi_i = hi_ref
-        hit = dap - delayed_cds - hi_start_cd - 1
-        if (yield_form == True) and (hit >= 0):  # noqa: E712
-            if (crop_type == 2) or (crop_type == 3):
-                # root/tuber or fruit/grain crops
-                if init_pre_adj == False:  # noqa: E712
-                    pre_adj = True
-                    f_pre = _hi_adj_pre_anthesis(biomass, biomass_ns, cc, dhi_pre)
-                if hit > 0:
-                    # water stress in the root zone or in the top soil, whichever is wetter
-                    _, dr_zt, dr_rz, taw_zt, taw_rz, _, _, _, _, _, _ = root_zone_dynamic(
-                        rzs, prof, th)
-                    if (dr_rz / taw_rz) <= (dr_zt / taw_zt):
-                        water_root_depletion = dr_rz
-                        taw = taw_rz
-                    else:
-                        water_root_depletion = dr_zt
-                        taw = taw_zt
-                    ksw_exp, ksw_sto, _, ksw_pol, _ = water_stress(
-                        p_up, p_lo, et_adj, beta_crop, fshape_w, log_p_up, log_p_lo,
-                        exp_fshape_w, t_early_sen, water_root_depletion, taw, et0, True)
-                if crop_type == 3:
-                    # pollination failure, only for fruit/grain crops
-                    if (hit > 0) and (hit <= flowering_cd):
-                        kst_pol_h, kst_pol_c = _temperature_stress(
-                            pol_heat_stress, tmax_lo, tmax_up, fshape_b, pol_cold_stress, tmin_up,
-                            tmin_lo, temp_max, temp_min)
-                        f_pol = _hi_adj_pollination(cc, f_pol, flowering_cd, cc_min, exc,
-                                                    ksw_pol, kst_pol_c, kst_pol_h, hit)
-                    hi_max = f_pol * hi0
-                else:
-                    hi_max = hi0
-                if hit > 0:
-                    s_cor1, s_cor2, fpost_upp, fpost_dwn, f_post = _hi_adj_post_anthesis(
-                        delayed_cds, s_cor1, s_cor2, dap, f_pre, cc, fpost_upp, fpost_dwn,
-                        canopy_dev_end_cd, hi_start_cd, a_hi, b_hi, yld_form_cd, hi_end_cd,
-                        ksw_exp, ksw_sto)
-                # limit the increase from combined pre- and post-anthesis stress
-                hi_mult = f_pre * f_post
-                if hi_mult > 1 + (dhi0 / 100):
-                    hi_mult = 1 + (dhi0 / 100)
-                if hi_max >= hi_i:
-                    harvest_index_adj = hi_mult * hi_i
-                else:
-                    harvest_index_adj = hi_mult * hi_max
-            elif crop_type == 1:
-                # leafy vegetables: no adjustment
-                harvest_index_adj = hi_i
-            else:
-                raise ValueError("CropType must be 1, 2 or 3")
-        else:
-            # no build-up outside the yield formation period
-            hi_i = init_hi
-            harvest_index_adj = init_hi_adj
-        hi = hi_i
-        hi_adj = harvest_index_adj
+@njit(cache=True, error_model="numpy")
+def harvest_index(s, c, rz, dr, dr_top, et0, temp_max, temp_min, growing_season):
+    """The harvest index of the day with and without its adjustment for stress, into the state,
+    with the factors of the adjustment. `dr` and `dr_top` are the depletions of the root zone and
+    the top soil at the end of the day (root_zone_water)."""
+    if not growing_season:
+        s.harvest_index = 0.0
+        s.harvest_index_adj = 0.0
+        return
+    hit = s.dap - s.delayed_cds - c.HIstartCD - 1
+    if not (s.yield_form and (hit >= 0)):
+        return  # no build-up outside the yield formation period
+    hi_i = s.hi_ref
+    cc = s.canopy_cover
+    f_pre = s.f_pre
+    f_pol = s.f_pol
+    if not s.pre_adj:
+        s.pre_adj = True
+        f_pre = _hi_adj_pre_anthesis(s.biomass, s.biomass_ns, cc, c.dHI_pre)
+    f_post = s.f_post
+    if hit > 0:
+        # water stress in the root zone or in the top soil, whichever is wetter
+        water_root_depletion, taw = stress_depletion(rz, dr, dr_top)
+        ksw_exp, ksw_sto, _, ksw_pol, _ = water_stress(
+            c, s.t_early_sen, water_root_depletion, taw, et0, True)
+        # pollination failure
+        if hit <= c.FloweringCD:
+            kst_pol_h, kst_pol_c = _temperature_stress(c, temp_max, temp_min)
+            f_pol = _hi_adj_pollination(cc, f_pol, c.FloweringCD, c.CCmin, c.exc, ksw_pol,
+                                        kst_pol_c, kst_pol_h, hit)
+        s.s_cor1, s.s_cor2, s.fpost_upp, s.fpost_dwn, f_post = _hi_adj_post_anthesis(
+            s.delayed_cds, s.s_cor1, s.s_cor2, s.dap, f_pre, cc, s.fpost_upp, s.fpost_dwn,
+            c.CanopyDevEndCD, c.HIstartCD, c.a_HI, c.b_HI, c.YldFormCD, c.HIendCD, ksw_exp,
+            ksw_sto)
+    hi_max = f_pol * c.HI0
+    # limit the increase from combined pre- and post-anthesis stress
+    hi_mult = f_pre * f_post
+    if hi_mult > 1 + (c.dHI0 / 100):
+        hi_mult = 1 + (c.dHI0 / 100)
+    if hi_max >= hi_i:
+        s.harvest_index_adj = hi_mult * hi_i
     else:
-        hi = 0.0
-        hi_adj = 0.0
-    return pre_adj, f_pre, f_pol, s_cor1, s_cor2, fpost_upp, fpost_dwn, f_post, hi, hi_adj
+        s.harvest_index_adj = hi_mult * hi_max
+    s.harvest_index = hi_i
+    s.f_pre = f_pre
+    s.f_pol = f_pol
+    s.f_post = f_post

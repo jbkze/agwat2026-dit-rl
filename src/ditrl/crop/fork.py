@@ -14,7 +14,8 @@ import numpy as np
 import pandas as pd
 
 import ditrl.crop  # noqa: F401  (sets the fork's DEVELOPMENT mode before aquacrop is imported)
-from aquacrop import AquaCropModel, Crop, InitialWaterContent, IrrigationManagement, Soil  # noqa: I001
+from aquacrop import (AquaCropModel, Crop, InitialWaterContent,  # noqa: I001
+                      IrrigationManagement, Soil)
 from aquacrop.utils import get_filepath, prepare_weather
 from ditrl.paths import REPO
 from ditrl.sites import Site

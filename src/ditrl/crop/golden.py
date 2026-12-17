@@ -192,8 +192,8 @@ def record(plan: Plan) -> int:
     changed = 0
     if old is not None and old != lines:
         changed = sum(a != b for a, b in zip(old[1:], lines[1:])) + abs(len(old) - len(lines))
-        print(f"WARNING: {changed} seasons differ from the digest in git: the fork, the platform or "
-              "the plan produce different reference seasons than before")
+        print(f"WARNING: {changed} seasons differ from the digest in git: the fork, the platform "
+              "or the plan produce different reference seasons than before")
     return changed
 
 

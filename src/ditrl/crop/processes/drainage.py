@@ -1,145 +1,125 @@
-"""Daily drainage, compiled: a line-by-line port of `aquacrop.solution.drainage` (fork 818b781).
+"""Drainage: water above field capacity drains downwards, compartment by compartment, limited by
+the drainage ability of each compartment and by its saturated hydraulic conductivity. A port of
+`aquacrop.solution.drainage`.
 
-Water above field capacity drains downwards, compartment by compartment, limited by the drainage
-ability of each compartment and by its saturated hydraulic conductivity. The soil profile comes as
-plain arrays per compartment. Every arithmetic operation keeps the order of the fork, because the
-results must match it bit for bit.
-
-The fork returns the new water contents and the fluxes in two new arrays of zeros. The port fills
-two arrays that the caller passes in, after setting them to zero, so that the daily step needs no
-allocation.
+The fork writes the new water contents into a new array; here they replace the old ones in place,
+which gives the same values, because compartment ii reads its old water content before any new
+value is written to it.
 """
 
 import numpy as np
-from numba import f8, njit
-
-PROFILE = f8[:]  # one value per soil compartment
-
-SIGNATURE = (
-    f8[:], f8[:],                                         # th, th_fc_adj
-    PROFILE, PROFILE, PROFILE, PROFILE, PROFILE, PROFILE,  # th_fc, th_s, tau, dz, dzsum, ksat
-    f8[:], f8[:],                                         # new th and flux out (filled here)
-)
+from numba import njit
 
 
-@njit(f8(f8, f8, f8, f8, f8), cache=True, error_model="numpy")
-def _drainage_ability(th, th_fc_adj, cth_s, cth_fc, ctau):
+@njit(cache=True, error_model="numpy")
+def _drainage_ability(th, th_fc_adj, th_s, th_fc, tau):
     """Drainage ability (m3/m3 per day) of a compartment at water content `th`: the block that the
     fork repeats five times, kept in the same order of operations."""
     if th <= th_fc_adj:
         dthdt = 0.0
-    elif th >= cth_s:
-        dthdt = ctau * (cth_s - cth_fc)
+    elif th >= th_s:
+        dthdt = tau * (th_s - th_fc)
         if (th - dthdt) < th_fc_adj:
             dthdt = th - th_fc_adj
     else:
-        dthdt = (
-            ctau
-            * (cth_s - cth_fc)
-            * ((np.exp(th - cth_fc) - 1) / (np.exp(cth_s - cth_fc) - 1))
-        )
+        dthdt = tau * (th_s - th_fc) * ((np.exp(th - th_fc) - 1) / (np.exp(th_s - th_fc) - 1))
         if (th - dthdt) < th_fc_adj:
             dthdt = th - th_fc_adj
     return dthdt
 
 
-@njit(SIGNATURE, cache=True, error_model="numpy")
-def drainage(th_init, th_fc_adj, th_fc, th_s, tau, dz, dzsum, ksat, thnew, flux_out):
-    """Drainage of one day. Returns the same values as the fork: the new water contents (in
-    `thnew`), the deep percolation (mm) and the flux out of each compartment (mm, in `flux_out`).
-    Neither array may be `th_init`."""
-    n = th_init.shape[0]
-    for ii in range(n):  # np.zeros(n) in the fork
-        thnew[ii] = 0.0
+@njit(cache=True, error_model="numpy")
+def drainage(s, soil, flux_out):
+    """Drainage of one day: changes the water contents of the state `s`, fills `flux_out` with the
+    flux out of each compartment (mm) and returns the deep percolation (mm)."""
+    th = s.th
+    th_fc_adj = s.th_fc_Adj
+    dzsum = s.dzsum
+    for ii in range(th.shape[0]):
         flux_out[ii] = 0.0
     drainsum = 0.0
 
-    for ii in range(n):
-        cth_fc = th_fc[ii]
-        cth_s = th_s[ii]
-        ctau = tau[ii]
-        cdz = dz[ii]
-        cdzsum = dzsum[ii]
-        cksat = ksat[ii]
+    for ii in range(th.shape[0]):
+        th_old = th[ii]
+        th_fc = soil.th_fc[ii]
+        th_s = soil.th_s[ii]
+        tau = soil.tau[ii]
+        dz = soil.dz[ii]
+        ksat = soil.ksat[ii]
 
-        # drainage ability of compartment ii
-        dthdt = _drainage_ability(th_init[ii], th_fc_adj[ii], cth_s, cth_fc, ctau)
-
-        # drainage from compartment ii (mm)
-        draincomp = dthdt * cdz * 1000
+        # drainage ability of compartment ii, and what drains from it (mm)
+        dthdt = _drainage_ability(th_old, th_fc_adj[ii], th_s, th_fc, tau)
+        draincomp = dthdt * dz * 1000
 
         # can compartment ii pass on what drains from the compartments above?
         excess = 0.0
-        prethick = cdzsum - cdz
+        prethick = dzsum[ii] - dz
         drainmax = dthdt * 1000 * prethick
-        drainability = drainsum <= drainmax
-
-        if drainability:
+        if drainsum <= drainmax:
             # no storage needed
-            thnew[ii] = th_init[ii] - dthdt
+            th[ii] = th_old - dthdt
             drainsum = drainsum + draincomp
-            if drainsum > cksat:
-                excess = excess + drainsum - cksat
-                drainsum = cksat
+            if drainsum > ksat:
+                excess = excess + drainsum - ksat
+                drainsum = ksat
         else:
-            # storage needed: water content thX whose drainage ability equals the inflow
+            # storage needed: water content thx whose drainage ability equals the inflow
             dthdt = drainsum / (1000 * prethick)
             if dthdt <= 0:
                 thx = th_fc_adj[ii]
-            elif ctau > 0:
-                a = 1 + ((dthdt * (np.exp(cth_s - cth_fc) - 1)) / (ctau * (cth_s - cth_fc)))
-                thx = cth_fc + np.log(a)
+            elif tau > 0:
+                a = 1 + ((dthdt * (np.exp(th_s - th_fc) - 1)) / (tau * (th_s - th_fc)))
+                thx = th_fc + np.log(a)
                 if thx < th_fc_adj[ii]:
                     thx = th_fc_adj[ii]
             else:
-                thx = cth_s + 0.01
+                thx = th_s + 0.01
 
-            if thx <= cth_s:
-                thnew[ii] = th_init[ii] + (drainsum / (1000 * cdz))
-                if thnew[ii] > thx:
-                    drainsum = (thnew[ii] - thx) * 1000 * cdz
-                    dthdt = _drainage_ability(thx, th_fc_adj[ii], cth_s, cth_fc, ctau)
-                    drainsum = drainsum + (dthdt * 1000 * cdz)
-                    if drainsum > cksat:
-                        excess = excess + drainsum - cksat
-                        drainsum = cksat
-                    thnew[ii] = thx - dthdt
-                elif thnew[ii] > th_fc_adj[ii]:
-                    dthdt = _drainage_ability(thnew[ii], th_fc_adj[ii], cth_s, cth_fc, ctau)
-                    thnew[ii] = thnew[ii] - dthdt
-                    drainsum = dthdt * 1000 * cdz
-                    if drainsum > cksat:
-                        excess = excess + drainsum - cksat
-                        drainsum = cksat
+            if thx <= th_s:
+                th[ii] = th_old + (drainsum / (1000 * dz))
+                if th[ii] > thx:
+                    drainsum = (th[ii] - thx) * 1000 * dz
+                    dthdt = _drainage_ability(thx, th_fc_adj[ii], th_s, th_fc, tau)
+                    drainsum = drainsum + (dthdt * 1000 * dz)
+                    if drainsum > ksat:
+                        excess = excess + drainsum - ksat
+                        drainsum = ksat
+                    th[ii] = thx - dthdt
+                elif th[ii] > th_fc_adj[ii]:
+                    dthdt = _drainage_ability(th[ii], th_fc_adj[ii], th_s, th_fc, tau)
+                    th[ii] = th[ii] - dthdt
+                    drainsum = dthdt * 1000 * dz
+                    if drainsum > ksat:
+                        excess = excess + drainsum - ksat
+                        drainsum = ksat
                 else:
                     drainsum = 0.0
-
-            elif thx > cth_s:
-                thnew[ii] = th_init[ii] + (drainsum / (1000 * cdz))
-                if thnew[ii] <= cth_s:
-                    if thnew[ii] > th_fc_adj[ii]:
-                        dthdt = _drainage_ability(thnew[ii], th_fc_adj[ii], cth_s, cth_fc, ctau)
-                        thnew[ii] = thnew[ii] - dthdt
-                        drainsum = dthdt * 1000 * cdz
-                        if drainsum > cksat:
-                            excess = excess + drainsum - cksat
-                            drainsum = cksat
+            elif thx > th_s:
+                th[ii] = th_old + (drainsum / (1000 * dz))
+                if th[ii] <= th_s:
+                    if th[ii] > th_fc_adj[ii]:
+                        dthdt = _drainage_ability(th[ii], th_fc_adj[ii], th_s, th_fc, tau)
+                        th[ii] = th[ii] - dthdt
+                        drainsum = dthdt * 1000 * dz
+                        if drainsum > ksat:
+                            excess = excess + drainsum - ksat
+                            drainsum = ksat
                     else:
                         drainsum = 0.0
-                elif thnew[ii] > cth_s:
+                elif th[ii] > th_s:
                     # excess above saturation
-                    excess = (thnew[ii] - cth_s) * 1000 * cdz
-                    dthdt = _drainage_ability(thnew[ii], th_fc_adj[ii], cth_s, cth_fc, ctau)
-                    thnew[ii] = cth_s - dthdt
-                    draincomp = dthdt * 1000 * cdz
+                    excess = (th[ii] - th_s) * 1000 * dz
+                    dthdt = _drainage_ability(th[ii], th_fc_adj[ii], th_s, th_fc, tau)
+                    th[ii] = th_s - dthdt
+                    draincomp = dthdt * 1000 * dz
                     drainmax = dthdt * 1000 * prethick
                     if drainmax > excess:
                         drainmax = excess
                     excess = excess - drainmax
                     drainsum = draincomp + drainmax
-                    if drainsum > cksat:
-                        excess = excess + drainsum - cksat
-                        drainsum = cksat
+                    if drainsum > ksat:
+                        excess = excess + drainsum - ksat
+                        drainsum = ksat
 
         flux_out[ii] = drainsum
 
@@ -150,12 +130,11 @@ def drainage(th_init, th_fc_adj, th_fc, th_s, tau, dz, dzsum, ksat, thnew, flux_
                 precomp = precomp - 1
                 if precomp < ii:
                     flux_out[precomp] = flux_out[precomp] - excess
-                thnew[precomp] = thnew[precomp] + (excess / (1000 * dz[precomp]))
-                if thnew[precomp] > th_s[precomp]:
-                    excess = (thnew[precomp] - th_s[precomp]) * 1000 * dz[precomp]
-                    thnew[precomp] = th_s[precomp]
+                th[precomp] = th[precomp] + (excess / (1000 * soil.dz[precomp]))
+                if th[precomp] > soil.th_s[precomp]:
+                    excess = (th[precomp] - soil.th_s[precomp]) * 1000 * soil.dz[precomp]
+                    th[precomp] = soil.th_s[precomp]
                 else:
                     excess = 0.0
 
-    deep_perc = drainsum
-    return thnew, deep_perc, flux_out
+    return drainsum

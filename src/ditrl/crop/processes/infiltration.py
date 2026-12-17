@@ -1,92 +1,44 @@
-"""Daily infiltration, compiled: a line-by-line port of `aquacrop.solution.infiltration` (fork
-818b781).
+"""Infiltration: rain and irrigation enter the soil from the top, compartment by compartment,
+limited by the drainage ability and the saturated hydraulic conductivity of each compartment; what
+cannot be stored backs up into the compartments above or runs off. A port of
+`aquacrop.solution.infiltration` for a field without bunds, where no water stays on the surface.
 
-Rain and irrigation enter the soil from the top, compartment by compartment, limited by the
-drainage ability and the saturated hydraulic conductivity of each compartment; what cannot be
-stored backs up into the compartments above or runs off. The soil profile comes as plain arrays
-per compartment. Every arithmetic operation keeps the order of the fork, because the results must
-match it bit for bit. The fork computes with numpy scalars, which give inf or nan on a division by
-zero instead of an error, so the port uses numpy's error model.
-
-The fork returns the new water contents in a new array, a copy of the old ones. The port fills an
-array that the caller passes in, so that the daily step needs no allocation.
+The fork computes with numpy scalars, which give inf or nan on a division by zero instead of an
+error, so the port uses numpy's error model. The fork writes the new water contents into a copy;
+here they replace the old ones in place, which gives the same values, because compartment ii
+reads its old water content before any new value is written to it.
 """
 
 import numpy as np
-from numba import b1, f8, njit
-
-PROFILE = f8[:]  # one value per soil compartment
-
-SIGNATURE = (
-    PROFILE, PROFILE, PROFILE, PROFILE, PROFILE,  # ksat, tau, th_s, th_fc, dz
-    f8, f8[:], f8[:],                             # surface storage, th_fc_adj, th
-    f8, f8, f8,                                   # infiltration so far, irrigation, efficiency
-    b1, f8,                                       # bunds, bund height
-    f8[:], f8, f8,                                # flux out (changed in place), deep perc, runoff
-    b1,                                           # growing season
-    f8[:],                                        # new th (filled here)
-)
+from numba import njit
 
 
-@njit(SIGNATURE, cache=True, error_model="numpy")
-def infiltration(ksat, tau, th_s, th_fc, dz,
-                 surface_storage, th_fc_adj, th, infl, irr, app_eff, bunds, z_bund,
-                 flux_out, deep_perc0, runoff0, growing_season, thnew):
-    """Infiltration of one day. Changes `flux_out` in place and returns the same values as the
-    fork: the new water contents (in `thnew`, which may not be `th`), surface storage, deep
-    percolation, total runoff, infiltration and `flux_out`."""
-    init_surface_storage = surface_storage
-    init_th_fc_adj = th_fc_adj
-    init_th = th
-    for ii in range(th.shape[0]):  # th * 1.0 in the fork
-        thnew[ii] = th[ii] * 1.0
-    n_comp = thnew.shape[0]
+@njit(cache=True, error_model="numpy")
+def infiltration(s, soil, flux_out, infl, irr, deep_perc0, runoff0, growing_season):
+    """Infiltration of the day's rain `infl` (after runoff) and irrigation `irr` (mm). Changes the
+    water contents of the state and `flux_out` (drainage's flux out of each compartment) in place.
+    Returns the deep percolation and the runoff of the day, `deep_perc0` and `runoff0` of drainage
+    and runoff included, and what infiltrated (mm)."""
+    th = s.th
+    th_fc_adj = s.th_fc_Adj
+    ksat, tau, th_s, th_fc, dz = soil.ksat, soil.tau, soil.th_s, soil.th_fc, soil.dz
+    n_comp = th.shape[0]
     infl = max(infl, 0.0)
 
     # irrigation, reduced by the application efficiency
-    if growing_season == True:  # noqa: E712
-        infl = infl + (irr * (app_eff / 100))
+    if growing_season:
+        infl = infl + (irr * (soil.app_eff / 100))
 
-    assert infl >= 0
-
-    # surface storage behind bunds
-    if bunds:
-        if z_bund > 0.001:
-            infl_tot = infl + surface_storage
-            if infl_tot > 0:
-                if infl_tot > ksat[0]:
-                    # infiltration limited by the conductivity of the top compartment
-                    to_store = ksat[0]
-                    surface_storage = infl_tot - ksat[0]
-                else:
-                    to_store = infl_tot
-                    surface_storage = 0.0
-                if surface_storage > (z_bund * 1000):
-                    # water overtops the bunds and runs off
-                    runoff_ini = surface_storage - (z_bund * 1000)
-                    surface_storage = z_bund * 1000
-                else:
-                    runoff_ini = 0.0
-            else:
-                to_store = 0.0
-                runoff_ini = 0.0
-        else:
-            # the fork leaves the water to store undefined here and stops with this error
-            raise UnboundLocalError("local variable 'ToStore' referenced before assignment")
+    # the top compartment takes at most its conductivity, the rest runs off
+    if infl > ksat[0]:
+        to_store = ksat[0]
+        runoff_ini = infl - ksat[0]
     else:
-        if infl > ksat[0]:
-            to_store = ksat[0]
-            runoff_ini = infl - ksat[0]
-        else:
-            to_store = infl
-            runoff_ini = 0.0
-        surface_storage = 0.0
-        # water left behind bunds removed today runs off
-        runoff_ini = runoff_ini + init_surface_storage
+        to_store = infl
+        runoff_ini = 0.0
 
     ii = -1
     runoff = 0.0
-
     if to_store > 0:
         while (to_store > 0) and (ii < n_comp - 1):
             ii = ii + 1
@@ -98,7 +50,7 @@ def infiltration(ksat, tau, th_s, th_fc, dz,
             if dthdt0 < dthdt_s:
                 # water content theta0 that drains at dthdt0
                 if dthdt0 <= 0:
-                    theta0 = init_th_fc_adj[ii]
+                    theta0 = th_fc_adj[ii]
                 else:
                     a = 1 + (
                         (dthdt0 * (np.exp(th_s[ii] - th_fc[ii]) - 1))
@@ -108,8 +60,8 @@ def infiltration(ksat, tau, th_s, th_fc, dz,
                 # keep theta0 between field capacity and saturation
                 if theta0 > th_s[ii]:
                     theta0 = th_s[ii]
-                elif theta0 <= init_th_fc_adj[ii]:
-                    theta0 = init_th_fc_adj[ii]
+                elif theta0 <= th_fc_adj[ii]:
+                    theta0 = th_fc_adj[ii]
                     dthdt0 = 0.0
             else:
                 theta0 = th_s[ii]
@@ -121,12 +73,11 @@ def infiltration(ksat, tau, th_s, th_fc, dz,
             if drainage > ksat[ii]:
                 drainmax = ksat[ii] - flux_out[ii]
 
-            diff = theta0 - init_th[ii]
-            if diff > 0:
-                thnew[ii] = thnew[ii] + (to_store / (1000 * dz[ii]))
-                if thnew[ii] > theta0:
-                    to_store = (thnew[ii] - theta0) * 1000 * dz[ii]
-                    thnew[ii] = theta0
+            if theta0 - th[ii] > 0:
+                th[ii] = th[ii] + (to_store / (1000 * dz[ii]))
+                if th[ii] > theta0:
+                    to_store = (th[ii] - theta0) * 1000 * dz[ii]
+                    th[ii] = theta0
                 else:
                     to_store = 0.0
 
@@ -143,10 +94,10 @@ def infiltration(ksat, tau, th_s, th_fc, dz,
                 while (excess > 0) and (precomp != 0):
                     precomp = precomp - 1
                     flux_out[precomp] = flux_out[precomp] - excess
-                    thnew[precomp] = thnew[precomp] + (excess / (dz[precomp] * 1000))
-                    if thnew[precomp] > th_s[precomp]:
-                        excess = (thnew[precomp] - th_s[precomp]) * 1000 * dz[precomp]
-                        thnew[precomp] = th_s[precomp]
+                    th[precomp] = th[precomp] + (excess / (dz[precomp] * 1000))
+                    if th[precomp] > th_s[precomp]:
+                        excess = (th[precomp] - th_s[precomp]) * 1000 * dz[precomp]
+                        th[precomp] = th_s[precomp]
                     else:
                         excess = 0.0
                 if excess > 0:
@@ -159,19 +110,6 @@ def infiltration(ksat, tau, th_s, th_fc, dz,
         runoff = 0.0
 
     runoff = runoff + runoff_ini
-
-    # surface storage behind bunds
-    if runoff > runoff_ini:
-        if bunds:
-            if z_bund > 0.001:
-                surface_storage = surface_storage + (runoff - runoff_ini)
-                if surface_storage > (z_bund * 1000):
-                    runoff = runoff_ini + (surface_storage - (z_bund * 1000))
-                    surface_storage = z_bund * 1000
-                else:
-                    runoff = runoff_ini
-
     deep_perc = deep_perc + deep_perc0
     infl = infl - runoff
-    runoff_tot = runoff + runoff0
-    return thnew, surface_storage, deep_perc, runoff_tot, infl, flux_out
+    return deep_perc, runoff + runoff0, infl
