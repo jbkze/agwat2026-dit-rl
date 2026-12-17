@@ -10,9 +10,10 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
-from ditrl.training.batch_env import BUDGET_TOLERANCE_MM, MASK, env_step
-from ditrl.training.kernels.fused import act_agent, policy_rows, sample_row
 from ditrl.crop.pyfloat import numpy_sum
+from ditrl.training.batch_env import MASK, env_step
+from ditrl.training.kernels.fused import act_agent, policy_rows, sample_row
+from ditrl.training.spec import BUDGET_TOLERANCE_MM
 
 DONE, EVALUATE, MASKED = 0, 1, 2
 

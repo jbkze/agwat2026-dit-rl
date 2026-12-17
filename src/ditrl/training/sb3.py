@@ -1,4 +1,4 @@
-"""Training and evaluation of PPO agents.
+"""Training and evaluation of single PPO agents with stable-baselines3.
 
 With `constraint: mask` the agent is a MaskablePPO from sb3-contrib, which applies the action mask
 both when sampling and in the policy update; otherwise it is a plain PPO from stable-baselines3.
@@ -30,7 +30,8 @@ from stable_baselines3.common.logger import configure
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.utils import set_random_seed
 
-from ditrl.training.env import EnvSpec, IrrigationEnv, profit
+from ditrl.training.env import IrrigationEnv
+from ditrl.training.spec import EnvSpec, profit
 
 HYPERPARAMETERS = ("learning_rate", "n_steps", "batch_size", "n_epochs", "gamma", "gae_lambda",
                    "clip_range", "ent_coef", "vf_coef", "max_grad_norm", "policy_kwargs", "seed")

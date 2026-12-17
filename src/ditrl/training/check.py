@@ -13,8 +13,9 @@ import numpy as np
 from ditrl.crop.season import StartStates
 from ditrl.plan import Plan
 from ditrl.training.batch_env import BatchEnv
-from ditrl.training.env import EnvSpec, IrrigationEnv
+from ditrl.training.env import IrrigationEnv
 from ditrl.training.observations import resolve, width
+from ditrl.training.spec import EnvSpec
 
 DEPTHS = [0, 1, 2, 3, 5, 8, 13, 21, 34]
 # (site, observation, constraint, reward, budget, interval, continuous, scaled)
