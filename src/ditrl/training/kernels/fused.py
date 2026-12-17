@@ -7,11 +7,9 @@ cores at once. An agent has about 10,000 parameters, which stay in the processor
 whole update.
 
 Nothing is allocated per minibatch: every agent gets its workspaces once per update, and the layers
-write into slots of them. The matrix products are those of ditrl.training.kernels.blas, which give
-the bits of numba's np.dot (OpenBLAS) without calling it, and tanh, exp and log come from
-ditrl.training.kernels.fastmath where a quick check at import finds that it gives the C library's
-bits. The update and the actions therefore give the same bits as with np.dot, np.tanh, np.exp and
-np.log.
+write into slots of them. The matrix products are those of ditrl.training.kernels.blas, which sum in
+a fixed order without calling BLAS, and tanh, exp and log are numba's np.tanh, np.exp and np.log
+(the C library's float32 functions).
 
 The parameters of agent a are row a of the flat arrays pi and vf, laid out as ppo.Layout describes
 them (the sizes and offsets arguments). `ditrl batch regress compare` checks the bits of training as
@@ -21,87 +19,20 @@ a whole.
 from __future__ import annotations
 
 import math
-import os
 
 import numpy as np
 from numba import njit, prange
 
-from ditrl.training.kernels import fastmath
 from ditrl.training.kernels.blas import dot, dot_nt, dot_tn, gemv_agents, view2d
 
 LOG_2PI = math.log(2 * math.pi)
 
 
 @njit(cache=True)
-def _libm_tanh_into(src, dst):
+def tanh_into(src, dst):
+    """dst[i] = tanh(src[i]) (the C library's tanhf) for 1-D float32 arrays."""
     for i in range(src.size):
         dst[i] = np.tanh(src[i])
-
-
-@njit(cache=True, inline="always")
-def _libm_exp(x):
-    return np.exp(x)
-
-
-@njit(cache=True, inline="always")
-def _libm_log(x):
-    return np.log(x)
-
-
-@njit(cache=True)
-def _fastmath_mismatches(x):
-    """Values of x for which fastmath's tanh, exp or log gives other bits than numba's np.tanh,
-    np.exp or np.log (the C library)."""
-    t = np.empty_like(x)
-    fastmath.tanh32_into(x, t)
-    bad = 0
-    for i in range(x.size):
-        if (fastmath._differ(t[i], np.tanh(x[i]))
-                or fastmath._differ(fastmath.exp32(x[i]), np.exp(x[i]))
-                or fastmath._differ(fastmath.log32(x[i]), np.log(x[i]))):
-            bad += 1
-    return bad
-
-
-@njit(cache=True)
-def _wide_tanh_mismatches(x):
-    """Values of x for which the 16-wide tanh gives other bits than numba's np.tanh. A function of
-    its own, so that numba compiles the AVX-512 code only where the processor has AVX-512."""
-    v = np.empty_like(x)
-    fastmath.tanh32_vec_into(x, v)
-    bad = 0
-    for i in range(x.size):
-        if fastmath._differ(v[i], np.tanh(x[i])):
-            bad += 1
-    return bad
-
-
-def _fastmath_agrees() -> bool:
-    """A quick check that fastmath reproduces this machine's C library: 4 million random bit
-    patterns and every multiple of 2^-16 in [-10, 10]. fastmath.verify() checks all 2^32 inputs
-    (50 s); DITRL_FASTMATH=0 turns fastmath off."""
-    if os.environ.get("DITRL_FASTMATH", "1") == "0":
-        return False
-    rng = np.random.default_rng(0)
-    x = np.concatenate([rng.integers(0, 2**32, 1 << 22, dtype=np.uint32).view(np.float32),
-                        (np.arange(-10 * 2**16, 10 * 2**16 + 1) / 2**16).astype(np.float32)])
-    if _fastmath_mismatches(x):
-        return False
-    return not fastmath.HAS_AVX512 or _wide_tanh_mismatches(x) == 0
-
-
-# The tanh of the hidden layers and every exp and log of the update and the actions: fastmath
-# where it gives the C library's bits, else the library. numba compiles the choice into its cache,
-# so after a change of DITRL_FASTMATH (or of the C library) the cache must be cleared.
-FASTMATH = _fastmath_agrees()
-if not FASTMATH:
-    tanh_into = _libm_tanh_into
-elif fastmath.HAS_AVX512:   # 16 values per register, the same bits (fastmath.tanh32_vec_into)
-    tanh_into = fastmath.tanh32_vec_into
-else:
-    tanh_into = fastmath.tanh32_into
-exp = fastmath.exp32 if FASTMATH else _libm_exp
-log = fastmath.log32 if FASTMATH else _libm_log
 
 
 @njit(cache=True)
@@ -173,9 +104,9 @@ def _backward(delta, x, flat, grad, sizes, offsets, buf, slot0, width, back, gw,
 
 @njit(cache=True)
 def _exp_into(t):
-    """t[q] = exp(t[q]) in a loop of its own, which LLVM vectorizes."""
+    """t[q] = exp(t[q]) for a 1-D float32 array."""
     for q in range(t.size):
-        t[q] = exp(t[q])
+        t[q] = np.exp(t[q])
 
 
 @njit(cache=True)
@@ -183,8 +114,8 @@ def _discrete_head(a, idx, out, delta, actions_d, old_logp, masks, has_masks, ad
                    t, row):
     """The categorical policy's part of the PPO gradient for agent a's minibatch: masked logits
     (written into out), log-softmax, ratio, clip and d(loss)/d(logits) into delta. Every value is
-    computed with the operations and the order of a loop over samples; only the exps of all
-    samples are taken together (t: bs * n_act floats, row: 3 * bs), so that they vectorize."""
+    computed with the operations and the order of a loop over samples; the exps of all samples
+    are taken in passes of their own (t: bs * n_act floats, row: 3 * bs)."""
     bs, n_act = out.shape
     mxs = row[:bs]
     lses = row[bs:2 * bs]
@@ -205,7 +136,7 @@ def _discrete_head(a, idx, out, delta, actions_d, old_logp, masks, has_masks, ad
         s = np.float32(0.0)
         for j in range(n_act):
             s += t[i * n_act + j]
-        lses[i] = mxs[i] + log(s)
+        lses[i] = mxs[i] + np.log(s)
     for i in range(bs):
         k = idx[i]
         ratios[i] = (out[i, actions_d[a, k]] - lses[i]) - old_logp[a, k]
@@ -271,14 +202,14 @@ def _minibatch_grads(a, epoch, start, pi, vf, log_std, pi_sizes, pi_offsets, vf_
     delta = view2d(delta_ws, 0, bs, n_act)
     if continuous:
         for j in range(n_act):
-            std[j] = exp(log_std[a, j])
+            std[j] = np.exp(log_std[a, j])
         for i in range(bs):
             k = idx[i]
             lp = np.float32(0.0)
             for j in range(n_act):
                 z = (actions_c[a, k, j] - out[i, j]) / std[j]
                 lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
-            ratio = exp(lp - old_logp[a, k])
+            ratio = np.exp(lp - old_logp[a, k])
             s1 = advs[i] * ratio
             lo = np.float32(1.0 - clip_range)
             hi = np.float32(1.0 + clip_range)
@@ -465,8 +396,8 @@ def _log_sum_exp(row, masks, a, i, has_masks):
         mx = max(mx, row[j])
     s = np.float32(0.0)
     for j in range(row.shape[0]):
-        s += exp(row[j] - mx)
-    return mx + log(s)
+        s += np.exp(row[j] - mx)
+    return mx + np.log(s)
 
 
 @njit(cache=True, inline="always")
@@ -479,7 +410,7 @@ def _choose(a, i, row, lse, log_std, masks, has_masks, continuous, deterministic
     if continuous:
         lp = np.float32(0.0)
         for j in range(n_act):
-            std = exp(log_std[a, j])
+            std = np.exp(log_std[a, j])
             z = np.float32(0.0) if deterministic else normals[a, i, j]
             actions_c[a, i, j] = row[j] + std * z
             lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
@@ -497,7 +428,7 @@ def _choose(a, i, row, lse, log_std, masks, has_masks, continuous, deterministic
         for j in range(n_act):
             if has_masks and not masks[a, i, j]:
                 continue
-            c += exp(row[j] - lse)
+            c += np.exp(row[j] - lse)
             if u < c:
                 pick = j
                 break

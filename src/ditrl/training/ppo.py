@@ -28,7 +28,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from ditrl.training.kernels import fused, gpu
+from ditrl.training.kernels import fused
 
 ADAM_EPS = 1e-5       # stable-baselines3's default for PPO
 
@@ -177,25 +177,9 @@ class Agents:
         obs, old_logp, adv, ret = (np.ascontiguousarray(x, np.float32)
                                    for x in (obs, log_probs, advantages, returns))
         active = np.ascontiguousarray(active, np.bool_)
-        device = self._gpu(n)
-        if device is not None and gpu.try_update(device, self, obs, actions_d, actions_c,
-                                                 old_logp, adv, ret, masks, has_masks, orders,
-                                                 active):
-            return
         fused.update(self.pi_flat, self.vf_flat, self.log_std, self.pi_layout.sizes,
                      self.pi_layout.offsets, self.vf_layout.sizes, self.vf_layout.offsets,
                      self.m_pi, self.v_pi, self.m_vf, self.v_vf, self.m_ls, self.v_ls,
                      self.adam_steps, obs, actions_d, actions_c, old_logp, adv, ret, masks,
                      has_masks, self.continuous, orders, cfg.batch_size, cfg.clip_range,
                      cfg.vf_coef, cfg.max_grad_norm, cfg.learning_rate, ADAM_EPS, active)
-
-    def _gpu(self, n: int):
-        """ditrl.training.kernels.gpu's update where it gives the bits of fused.update: a GPU, the
-        C library's tanh, exp and log rebuilt (fused.FASTMATH), and the shapes its kernels are
-        written for."""
-        cfg = self.cfg
-        if not (fused.FASTMATH and tuple(cfg.net_arch) == (gpu.HIDDEN, gpu.HIDDEN)
-                and cfg.batch_size == gpu.BS and n % gpu.BS == 0
-                and self.pi_layout.sizes[0] <= gpu.HIDDEN and self.pi_layout.sizes[-1] <= 16):
-            return None
-        return gpu.gpu_update()
