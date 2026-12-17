@@ -105,7 +105,7 @@ class DecodedYields:
     model's `evaluate_decisions` with a cache of season states of its own."""
 
     def __init__(self, model, action: dict, cache_size: int):
-        from ditrl.getoptis.algorithm import StateCache
+        from ditrl.getoptis import StateCache
         self.model, self.action = model, action
         self.cache = StateCache(cache_size)
 
@@ -117,7 +117,7 @@ class DecodedYields:
 
 
 def _model(plan: Plan, context: str, year: int, section: str = "getoptis_oracle"):
-    from ditrl.getoptis.algorithm import CompiledYields
+    from ditrl.getoptis import CompiledYields
     key = (section, context, year)
     if key not in _MODELS:
         cfg = plan.raw[section]
@@ -136,7 +136,7 @@ def solve(plan: Plan, case: dict, seed: int) -> dict:
     """All runs of one case, in rounds, until the best value has settled."""
     from numba import set_num_threads
 
-    from ditrl.getoptis.algorithm import MatlabRandom, Settings, run_many
+    from ditrl.getoptis import MatlabRandom, Settings, run_many
     set_num_threads(1)
     cfg = plan.raw["getoptis_oracle"]
     t0 = time.perf_counter()
