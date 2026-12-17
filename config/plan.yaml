@@ -203,7 +203,7 @@ golden:
 # --- GET-OPTIS oracle --------------------------------------------------------------------------------
 #   ditrl [--runs DIR] getoptis oracle [--workers N]     DIR/getoptis/cases.jsonl, resumable
 # The best schedule of every year with the year's weather known (EA-DS), found by GET-OPTIS
-# (src/ditrl/getoptis.py, the port of the MATLAB code) on the compiled crop model, for every context,
+# (ditrl.getoptis, the port of the MATLAB code) on the compiled crop model, for every context,
 # year and budget, in two action spaces:
 #   continuous   GET-OPTIS as it is: events on any day, volumes between minvol and maxvol
 #   agents       the same search, its schedule decoded onto the agents' decisions: every `interval`
@@ -236,7 +236,7 @@ getoptis_oracle:
 # --- CMA-ES oracle ---------------------------------------------------------------------------------
 #   ditrl cma oracle [--workers N] [--limit N] [--shard I/N]   writes runs/cma/cases.jsonl
 # The best schedule of every year with the year's weather known, found by pycma's BIPOP-CMA-ES
-# (src/ditrl/cma_oracle.py) on the compiled crop model, for the contexts, budget shares and action
+# (ditrl.oracle.cma) on the compiled crop model, for the contexts, budget shares and action
 # spaces of the training ablation. One run searches `cma.events_per_max * ceil(budget /
 # cma.event_mm)` events, each a day in the first `season_days` and a depth up to `cma.event_mm`; a
 # schedule above the budget is scaled down to it before it is simulated, so every simulated schedule

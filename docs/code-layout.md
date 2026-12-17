@@ -15,8 +15,8 @@ Working plan for branch `unified`. Each package is self-contained, has a short p
 |---|---|---|
 | `ditrl.crop` | the AquaCrop crop model of this study: parameters and setup, state, the daily processes, the daily step over a batch of seasons, reference check against the AquaCrop-OSPy fork, speed | `compiled/`, `sites.py`, `golden.py`, `speed.py` |
 | `ditrl.training` | DRL: environments, observations, rewards, the batched PPO trainer (network kernels, fast math, GPU update), rollouts, the stable-baselines3 trainer, checks | `batch/`, `env.py`, `observations.py`, `drl.py` |
-| `ditrl.getoptis` | GET-OPTIS: the MATLAB port (reference), the compiled operators, the yield models and the state cache, parallel runs | `getoptis.py`, `getoptis_compiled.py` |
-| `ditrl.oracle` | the oracle experiments: cases and decoding onto the agents' action spaces, the GET-OPTIS oracle, the CMA-ES oracle, the pymoo GA of E0 | `getoptis_oracle.py`, `cma_oracle.py`, `oracle.py` |
+| `ditrl.getoptis` | GET-OPTIS: the MATLAB port, which stays the reference (`algorithm.py`), the same operators compiled (`compiled.py`), single runs, many runs side by side and runs over processes (`runs.py`), the yield models (`yields.py`) and the cache of season states (`cache.py`) | `getoptis.py`, `getoptis_compiled.py` |
+| `ditrl.oracle` | the oracle experiments: the plan settings (`settings.py`), cases, their yield models and the decoding onto the agents' action spaces (`cases.py`), the rounds of runs per case and the resumable job loop of both oracles (`run.py`), the two searches (`getoptis.py`, `cma.py`), and the pymoo GA of E0 (`pymoo_ga.py`) | `getoptis_oracle.py`, `cma_oracle.py`, `oracle.py` |
 | `ditrl` (top) | experiment plan, job store, runner, tasks, rules, export, command line | unchanged files |
 | `ditrl.analysis`, `ditrl.report` | figures, tables, reports | unchanged |
 

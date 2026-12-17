@@ -1,8 +1,15 @@
 """The genetic algorithm of `ditrl.getoptis`, compiled with numba.
 
-Every operator here does what its namesake in `ditrl.getoptis` does, with the same random draws in the same order and the same floating-point operations, so a run gives every objective value and every calendar of the Python port bit for bit (`scratch/2026-10-23_getoptis_reference.py`). numba draws from the run's own `numpy.random.Generator`, and its `random`, `standard_normal`, `integers` and `permutation` give numpy's numbers. The Python port stays the reference: it is the line-by-line translation of the MATLAB code and the only one that accepts a replayed random stream (`MatlabRandom` subclasses).
+Every operator here does what its namesake in the Python port (`ditrl.getoptis.algorithm`) does,
+with the same random draws in the same order and the same floating-point operations, so a run gives
+every objective value and every calendar of the port bit for bit. numba draws from the run's own
+`numpy.random.Generator`, and its `random`, `standard_normal`, `integers` and `permutation` give
+numpy's numbers. The port stays the reference: it is the line-by-line translation of the MATLAB
+code and the only one that accepts a replayed random stream (`MatlabRandom` subclasses).
 
-A run advances one generation per call of `generation`, which returns the slots whose schedules need the yield model; the caller evaluates the slots of all runs at once and writes their objective values with `objectives`.
+A run advances one generation per call of `generation`, which returns the slots whose schedules
+need the yield model; the caller (`ditrl.getoptis.runs`) evaluates the slots of all runs at once
+and writes their objective values with `objectives`.
 """
 
 from __future__ import annotations
@@ -14,13 +21,11 @@ import numpy as np
 from numba import njit
 
 from ditrl.crop.pyfloat import c_pow
-
-REALMAX = np.finfo(float).max
-TINY = 2.0**-1074
+from ditrl.getoptis.algorithm import REALMAX, TINY
 
 
 class Params(NamedTuple):
-    """The numbers of a `getoptis.Settings` that the operators read."""
+    """The numbers of an `algorithm.Settings` that the operators read."""
 
     popsize: int
     season: int
@@ -45,6 +50,7 @@ class Params(NamedTuple):
 
 
 def params(st) -> Params:
+    """The Params of a Settings."""
     return Params(st.popsize, st.season, st.mindt, st.endgen, st.stagnation, st.tournsize,
                   st.min_irrs, st.ini_min_irrs, st.ini_max_irrs, st.max_irrs, st.initial_size,
                   math.ceil(st.season / st.irr_factor), st.season / st.irr_factor,
@@ -57,7 +63,7 @@ def params(st) -> Params:
 
 @njit(cache=True)
 def seqsum(x):
-    """getoptis.seqsum: x[0] + x[1] + ... from the left (numpy's cumsum)."""
+    """algorithm.seqsum: x[0] + x[1] + ... from the left (numpy's cumsum)."""
     if x.shape[0] == 0:
         return 0.0
     total = x[0]
@@ -68,7 +74,7 @@ def seqsum(x):
 
 @njit(cache=True)
 def mround(x):
-    """getoptis._mround_scalar; also getoptis.mround wherever a -0.0 cannot reach the result."""
+    """algorithm._mround_scalar; also algorithm.mround wherever a -0.0 cannot reach the result."""
     t = float(math.trunc(x))
     if abs(x - t) >= 0.5:
         return t + math.copysign(1.0, x)
@@ -83,7 +89,7 @@ def normrnd(g, sigma):
 
 @njit(cache=True)
 def quantile(x, p):
-    """getoptis.matlab_quantile."""
+    """algorithm.matlab_quantile."""
     x = np.sort(x)
     n = x.shape[0]
     r = (100 * p / 100) * n
@@ -109,7 +115,7 @@ def objectives(yields, p, res, slots):
 
 @njit(cache=True)
 def randfixedsum(n, s, a, b, g):
-    """getoptis.randfixedsum."""
+    """algorithm.randfixedsum."""
     if n < 1 or s < n * a or s > n * b or a >= b:
         raise ValueError("randfixedsum needs n >= 1, n*a <= s <= n*b and a < b")
     s = (s - n * a) / (b - a)
@@ -155,7 +161,7 @@ def randfixedsum(n, s, a, b, g):
 
 @njit(cache=True)
 def schedule_to_calend(days, water, season, out):
-    """getoptis.schedule_to_calend, into `out`."""
+    """algorithm.schedule_to_calend, into `out`."""
     out[:] = 0.0
     for i in range(days.shape[0]):
         if days[i] <= season:
@@ -164,7 +170,7 @@ def schedule_to_calend(days, water, season, out):
 
 @njit(cache=True)
 def kill_min_water(water):
-    """getoptis.kill_min_water, in place."""
+    """algorithm.kill_min_water, in place."""
     positive = 0
     minw = np.inf
     for v in water:
@@ -202,7 +208,7 @@ def _min_positive(water):
 
 @njit(cache=True)
 def fix_schedule(days, water, par):
-    """getoptis.fix_schedule, on a copy of `water`."""
+    """algorithm.fix_schedule, on a copy of `water`."""
     water = water.copy()
     n = days.shape[0]
     if n > 1:
@@ -252,7 +258,7 @@ def fix_schedule(days, water, par):
 
 @njit(cache=True)
 def crossover(irr1, irr2, par, g):
-    """getoptis.crossover."""
+    """algorithm.crossover."""
     n = irr1.shape[0]
     part = par.crosspart
     child = np.empty(n)
@@ -275,7 +281,7 @@ def crossover(irr1, irr2, par, g):
 
 @njit(cache=True)
 def _nearest_free(taken, target, last):
-    """getoptis._nearest_free."""
+    """algorithm._nearest_free."""
     if target < 1:
         d = 1
         while taken[d]:
@@ -321,7 +327,7 @@ def _rescaled(days, water, oldwater, par):
 
 @njit(cache=True)
 def mutate_no_gap(days, water, par, g):
-    """getoptis._mutate_no_gap (mindt = 0)."""
+    """algorithm._mutate_no_gap (mindt = 0)."""
     days = days.copy()
     water = water.copy()
     oldwater = water.copy()
@@ -356,7 +362,7 @@ def mutate_no_gap(days, water, par, g):
 
 @njit(cache=True)
 def mutate_gap(days, water, par, g):
-    """getoptis.mutate for mindt > 0."""
+    """algorithm.mutate for mindt > 0."""
     days = days.copy()
     water = water.copy()
     oldwater = water.copy()
@@ -399,7 +405,7 @@ def mutate_gap(days, water, par, g):
 
 @njit(cache=True)
 def _events(calendar):
-    """getoptis.calend_to_schedule."""
+    """algorithm.calend_to_schedule."""
     n = 0
     for v in calendar:
         if v > 0:
@@ -433,7 +439,7 @@ def initial(g, par):
 
 @njit(cache=True)
 def _improving(res, generation, par):
-    """getoptis._algorithm.improving."""
+    """algorithm.get_optis.improving."""
     P = par.popsize
     end = generation * P
     start = max(0, end - P * par.stagnation)
