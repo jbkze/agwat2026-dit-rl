@@ -38,8 +38,14 @@ from ditrl.training.spec import BUDGET_TOLERANCE_MM, CONSTRAINTS, REWARDS
 MASK, REJECT, PENALTY = (CONSTRAINTS.index(c) for c in ("mask", "reject", "penalty"))
 DENSE, PROFIT = REWARDS.index("dense"), REWARDS.index("profit")
 
-# the code of a feature is its position in observations.FEATURES (see observe_season)
-FEATURES = list(observations.FEATURES)
+# the code of a feature in observe_season is its position here
+FEATURES = ["remaining_budget", "root_zone_water", "deep_percolation", "expansion_stress",
+            "growth_stage", "day_of_month", "month", "relative_depletion", "days_after_planting",
+            "irrigation_so_far", "canopy_cover", "biomass", "weather_last_7_days",
+            "weather_season_sum", "weather_yesterday", "growth_stage_one_hot",
+            "weather_next_7_days"]
+if FEATURES != list(observations.FEATURES):
+    raise ImportError("observe_season does not cover observations.FEATURES in their order")
 WIDTHS = np.array([observations.width([f]) for f in FEATURES], np.int64)
 
 WR, DEEP_PERC, ES, ES_POT, TR, TR_POT = (FLUX[k] for k in ("Wr", "DeepPerc", "Es", "EsPot", "Tr",

@@ -109,10 +109,7 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
                 slot = -1
                 if node[a] >= 0 and key in act_tree:
                     slot = act_tree[key]
-                act_count[3] += 1
-                if slot >= 0:
-                    act_count[2] += 1
-                else:
+                if slot < 0:
                     todo[n_todo] = a
                     n_todo += 1
                 slot_of[a] = slot

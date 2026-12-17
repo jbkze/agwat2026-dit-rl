@@ -208,7 +208,7 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
     act_out = np.zeros((T * A if E == 1 else 1, n_actions), np.float32)
     act_lse = np.zeros(act_out.shape[0], np.float32)
     act_value = np.zeros(act_out.shape[0], np.float32)
-    act_count = np.zeros(4, np.int64)   # outputs kept, the tree restart they belong to, hits, calls
+    act_count = np.zeros(2, np.int64)   # outputs kept, the tree restart they belong to
     max_depth = env.max_depth if continuous else 0.0
     obs = env.reset()
     log(f"group of {A} agents x {E} environments: setup {time.perf_counter() - t0:.1f} s")

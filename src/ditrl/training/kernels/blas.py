@@ -133,8 +133,8 @@ def _chains_codegen(mode):
                 bp = builder.gep(b_data, [builder.add(builder.mul(p, b_strides[0]), col)])
                 w = builder.call(load_m, [builder.bitcast(bp, vptr), align, mask, zero])
                 for q in range(r):
-                    ap = builder.gep(a_data, [builder.add(builder.mul(builder.add(i0, const(q)), sa_i),
-                                                          builder.mul(p, sa_p))])
+                    row = builder.mul(builder.add(i0, const(q)), sa_i)
+                    ap = builder.gep(a_data, [builder.add(row, builder.mul(p, sa_p))])
                     x = builder.load(builder.bitcast(ap, f32.as_pointer()))
                     builder.store(builder.call(fma_v, [splat(x, f32), w, builder.load(into[q])]),
                                   into[q])
@@ -333,8 +333,8 @@ def _agent_chains_codegen(mode):
                     p = builder.add(p0, builder.mul(loop.index, const(step)))
                     at = builder.add(builder.mul(builder.mul(p, m), four), col)
                     for q in range(r):
-                        w = builder.call(load_m, [builder.bitcast(builder.gep(bases[q], [at]), vptr),
-                                                  align, mask, zero])
+                        wp = builder.bitcast(builder.gep(bases[q], [at]), vptr)
+                        w = builder.call(load_m, [wp, align, mask, zero])
                         xp = builder.gep(x_data, [builder.add(builder.mul(builder.add(i0, const(q)),
                                                                           x_row),
                                                               builder.mul(p, four))])
@@ -669,8 +669,8 @@ def _transpose(typingctx, w, wt):
                 rows = out
             for q in range(LANES):   # row c0 + q of wt, columns r0 ..
                 c = builder.add(c0, const(q))
-                p = builder.bitcast(builder.gep(dst.data, [builder.add(builder.mul(c, ld_dst), r0)]),
-                                    vptr)
+                at = builder.add(builder.mul(c, ld_dst), r0)
+                p = builder.bitcast(builder.gep(dst.data, [at]), vptr)
                 if cols_in_dst is None:
                     builder.store(rows[q], p, align=4)
                 else:
