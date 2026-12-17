@@ -26,6 +26,9 @@ dependencies = [
     "setuptools==84.0.0",    # numba.pycc imports it at runtime (AquaCrop imports numba.pycc)
 ]
 
+[project.optional-dependencies]
+gpu = ["pyopencl==2026.1.4"]   # the PPO update on an OpenCL GPU (ditrl.batch.gpu)
+
 [project.scripts]
 ditrl = "ditrl.cli:main"
 
@@ -35,6 +38,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"ditrl.batch" = ["*.cl"]
 
 [tool.ruff]
 line-length = 100

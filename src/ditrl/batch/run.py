@@ -147,7 +147,9 @@ def run(plan: Plan, store: Store, selection: list[str], max_agents: int, envs: i
                        "workers": workers}
     write_json(store.manifests / f"{info['started'].replace(':', '')}_{info['host']}_batch.json",
                info)
-    chunks = _chunks(plan, store, selection, max_agents)
+    # largest groups first, so that the small remainders fill the processes at the end; a group's
+    # outcomes depend only on its jobs and its seed, not on when it runs
+    chunks = sorted(_chunks(plan, store, selection, max_agents), key=len, reverse=True)
     if workers <= 1:
         for number, chunk in enumerate(chunks, 1):
             train_chunk(plan, store, chunk, envs, info["commit"], number)

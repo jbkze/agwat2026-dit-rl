@@ -12,10 +12,12 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
+from numba import types
+from numba.typed import Dict
 
 from ditrl.batch.env import CONSTRAINTS, BatchEnv
-from ditrl.batch.fused import FusedAgents
-from ditrl.batch.ppo import Agents, PPOConfig, advantages, to_tensor
+from ditrl.batch.fused import FusedAgents, advantages as fused_advantages
+from ditrl.batch.ppo import Agents, PPOConfig, to_tensor
 from ditrl.batch.rollout import EVALUATE, MASKED, collect
 from ditrl.compiled.season import StartStates
 
@@ -67,7 +69,7 @@ class Outcome:
 
 
 def _env(starts, group: Group, jobs: list[AgentJob], per_agent: int, years_of, *,
-         scale=None, seed=0, auto_reset=True) -> BatchEnv:
+         scale=None, seed=0, auto_reset=True, cache_size=600_000) -> BatchEnv:
     rep = lambda values: [v for v in values for _ in range(per_agent)]   # noqa: E731
     return BatchEnv(starts, group.features, group.interval, rep([j.budgets for j in jobs]),
                     rep([j.constraint for j in jobs]), rep([j.reward for j in jobs]),
@@ -75,7 +77,7 @@ def _env(starts, group: Group, jobs: list[AgentJob], per_agent: int, years_of, *
                     max_depth=group.max_depth, penalties=rep([j.penalty for j in jobs]),
                     dense_weights=rep([j.dense_weight for j in jobs]),
                     scale=None if scale is None else rep(scale), prices=group.prices, seed=seed,
-                    auto_reset=auto_reset)
+                    auto_reset=auto_reset, cache_size=cache_size)
 
 
 def _random_actions(env: BatchEnv, rng: np.random.Generator):
@@ -97,7 +99,8 @@ def observation_scales(starts, group: Group, jobs: list[AgentJob], seed: int) ->
     if not chosen:
         return scales
     per = max(j.normalize_seasons for j in chosen)
-    env = _env(starts, group, chosen, per, lambda j: j.train_years, seed=seed, auto_reset=False)
+    env = _env(starts, group, chosen, per, lambda j: j.train_years, seed=seed, auto_reset=False,
+               cache_size=0)
     env.reset()
     rng = np.random.default_rng(seed)
     rows = [[] for _ in chosen]
@@ -125,7 +128,7 @@ class Evaluation:
         self.years = [y for c in padded for y, _ in c]
         self.budgets = [b for c in padded for _, b in c]
         self.env = _env(starts, group, jobs, self.per, lambda j: getattr(j, f"{split}_years"),
-                        scale=scales, auto_reset=False)
+                        scale=scales, auto_reset=False, cache_size=20_000)
 
     def __call__(self, agents: Agents) -> list[list[dict]]:
         return _evaluate(self.env, agents, self.lengths, self.per, self.years, self.budgets)
@@ -195,13 +198,24 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
             "rewards": np.zeros((T, A, E), np.float32), "dones": np.zeros((T, A, E), np.float32),
             "masks": np.zeros((T, A, E, n_act), np.bool_)}
     depths = np.zeros(0) if continuous else env.depths
+    act_out = np.zeros((T * A if E == 1 else 1, n_act), np.float32)
+    act_lse = np.zeros(act_out.shape[0], np.float32)
+    act_value = np.zeros(act_out.shape[0], np.float32)
+    act_count = np.zeros(4, np.int64)   # outputs kept, the tree restart they belong to, hits, calls
     max_depth = env.max_depth if continuous else 0.0
     obs = env.reset()
     log(f"group of {A} agents x {E} environments: setup {time.perf_counter() - t0:.1f} s")
     t_rollout = t_update = t_eval = 0.0
+    keep_counts = keep if keep is not None else {}
+    keep_counts["act_count"] = act_count
     seen_events = 0
     while active.any() and steps < rule["max_steps"]:
         t = 0
+        # policy outputs of this rollout per agent, tree node and budget (rollout.collect), new
+        # with every update, since the weights change: a typed Dict has no clear() of its own in
+        # Python, and the generic one pops its up to T * A entries one call at a time
+        act_tree = Dict.empty(key_type=types.UniTuple(types.int64, 3), value_type=types.int64)
+        act_count[0] = 0
         while t < T:
             tr = time.perf_counter()
             status, t, steps = collect(
@@ -211,7 +225,8 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
                 agents.vf_layout.sizes, agents.vf_layout.offsets, continuous, agents.rng, depths,
                 max_depth, env.rng, env.compiled_args(), bufs["obs"], bufs["actions_d"],
                 bufs["actions_c"], bufs["log_probs"], bufs["values"], bufs["rewards"],
-                bufs["dones"], bufs["masks"], obs)
+                bufs["dones"], bufs["masks"], obs, env.node, env.tree_count, act_tree,
+                act_out, act_lse, act_value, act_count)
             t_rollout += time.perf_counter() - tr
             if status == MASKED:
                 raise RuntimeError("a masked depth was proposed")
@@ -238,18 +253,17 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
         last = agents.value(to_tensor(obs).view(A, E, -1))
         rollout = {"obs": torch.from_numpy(bufs["obs"]),
                    "actions": torch.from_numpy(bufs["actions_c" if continuous else "actions_d"]),
-                   "log_probs": torch.from_numpy(bufs["log_probs"]),
-                   "values": torch.from_numpy(bufs["values"]),
-                   "rewards": torch.from_numpy(bufs["rewards"]),
-                   "dones": torch.from_numpy(bufs["dones"])}   # [T, A, E, ...]
+                   "log_probs": torch.from_numpy(bufs["log_probs"])}   # [T, A, E, ...]
         if not continuous:
             rollout["masks"] = torch.from_numpy(bufs["masks"])
-        adv, ret = advantages(rollout["rewards"], rollout["values"], rollout["dones"], last,
-                              cfg.gamma, cfg.gae_lambda)
+        # advantages and returns, agent-major [A, T * E] as the update takes the samples
+        adv, ret = np.empty((A, T * E), np.float32), np.empty((A, T * E), np.float32)
+        fused_advantages(bufs["rewards"], bufs["values"], bufs["dones"], last.numpy(),
+                         np.float32(cfg.gamma), np.float32(cfg.gamma * cfg.gae_lambda), adv, ret)
         flat = lambda x: x.transpose(0, 1).reshape(A, T * E, *x.shape[3:])   # noqa: E731
         data = {"obs": flat(rollout["obs"]), "actions": flat(rollout["actions"]),
-                "log_probs": flat(rollout["log_probs"]), "advantages": flat(adv),
-                "returns": flat(ret)}
+                "log_probs": flat(rollout["log_probs"]), "advantages": torch.from_numpy(adv),
+                "returns": torch.from_numpy(ret)}
         if "masks" in rollout:
             data["masks"] = flat(rollout["masks"])
         agents.update(data, torch.as_tensor(active), generator)

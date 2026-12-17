@@ -7,14 +7,19 @@ takes it that way. Crop parameters and the model state enter as plain numbers, a
 coefficients that the fork passes around as named tuples are passed as single numbers. Division
 follows numpy's rules, because the fork divides numpy floats here. Every arithmetic operation keeps
 the order of the fork, because the results must match it bit for bit.
+
+The fork computes the water and temperature stress every day of the season. The port computes
+them only on the days that use them, the days after the start of yield formation, which gives the
+same results, because computing them changes no other value. On all other days the port skips the
+root zone water and the stress coefficients.
 """
 
 import numpy as np
 from ditrl.compiled.root_zone_water import STATIC, root_zone_dynamic, root_zone_static
-from aquacrop.solution.water_stress import water_stress
 from numba import b1, f8, i8, njit
 
 from ditrl.compiled.transpiration import PROFILE_TUPLE
+from ditrl.compiled.water_stress import stress_constants, water_stress
 
 
 @njit((i8, f8, f8, f8, i8, f8, f8, f8, f8), cache=True, error_model="numpy")
@@ -191,6 +196,7 @@ SIGNATURE = (
     PROFILE_TUPLE, f8,                              # soil: profile, topsoil depth
     f8, f8, f8[:], f8[:], f8, f8, f8[:],            # crop: Zmin, Aer, p_up, p_lo, ETadj, beta,
                                                     #   fshape_w
+    f8[:], f8[:], f8[:],                            # crop: their stress_constants
     i8, f8, f8, f8, i8, f8, f8,                     # crop: PolHeatStress, Tmax_lo, Tmax_up,
                                                     #   fshape_b, PolColdStress, Tmin_up, Tmin_lo
     f8, i8, f8, f8, f8, f8, f8, f8,                 # crop: HIstartCD, CropType, dHI_pre,
@@ -212,6 +218,7 @@ SIGNATURE = (
 def harvest_index(
     prof, z_top,
     zmin, aer, p_up, p_lo, et_adj, beta_crop, fshape_w,
+    log_p_up, log_p_lo, exp_fshape_w,
     pol_heat_stress, tmax_lo, tmax_up, fshape_b, pol_cold_stress, tmin_up, tmin_lo,
     hi_start_cd, crop_type, dhi_pre, flowering_cd, cc_min, exc, hi0, dhi0,
     canopy_dev_end_cd, a_hi, b_hi, yld_form_cd, hi_end_cd,
@@ -226,21 +233,6 @@ def harvest_index(
     init_pre_adj = pre_adj
 
     if growing_season == True:  # noqa: E712
-        # water stress in the root zone or in the top soil, whichever is wetter
-        _, dr_zt, dr_rz, taw_zt, taw_rz, _, _, _, _, _, _ = root_zone_dynamic(rzs, prof, th)
-        if (dr_rz / taw_rz) <= (dr_zt / taw_zt):
-            water_root_depletion = dr_rz
-            taw = taw_rz
-        else:
-            water_root_depletion = dr_zt
-            taw = taw_zt
-        ksw_exp, ksw_sto, ksw_sen, ksw_pol, ksw_sto_lin = water_stress(
-            p_up, p_lo, et_adj, beta_crop, fshape_w, t_early_sen, water_root_depletion, taw, et0,
-            True)
-        kst_pol_h, kst_pol_c = _temperature_stress(
-            pol_heat_stress, tmax_lo, tmax_up, fshape_b, pol_cold_stress, tmin_up, tmin_lo,
-            temp_max, temp_min)
-
         hi_i = hi_ref
         hit = dap - delayed_cds - hi_start_cd - 1
         if (yield_form == True) and (hit >= 0):  # noqa: E712
@@ -249,9 +241,25 @@ def harvest_index(
                 if init_pre_adj == False:  # noqa: E712
                     pre_adj = True
                     f_pre = _hi_adj_pre_anthesis(biomass, biomass_ns, cc, dhi_pre)
+                if hit > 0:
+                    # water stress in the root zone or in the top soil, whichever is wetter
+                    _, dr_zt, dr_rz, taw_zt, taw_rz, _, _, _, _, _, _ = root_zone_dynamic(
+                        rzs, prof, th)
+                    if (dr_rz / taw_rz) <= (dr_zt / taw_zt):
+                        water_root_depletion = dr_rz
+                        taw = taw_rz
+                    else:
+                        water_root_depletion = dr_zt
+                        taw = taw_zt
+                    ksw_exp, ksw_sto, _, ksw_pol, _ = water_stress(
+                        p_up, p_lo, et_adj, beta_crop, fshape_w, log_p_up, log_p_lo,
+                        exp_fshape_w, t_early_sen, water_root_depletion, taw, et0, True)
                 if crop_type == 3:
                     # pollination failure, only for fruit/grain crops
                     if (hit > 0) and (hit <= flowering_cd):
+                        kst_pol_h, kst_pol_c = _temperature_stress(
+                            pol_heat_stress, tmax_lo, tmax_up, fshape_b, pol_cold_stress, tmin_up,
+                            tmin_lo, temp_max, temp_min)
                         f_pol = _hi_adj_pollination(cc, f_pol, flowering_cd, cc_min, exc,
                                                     ksw_pol, kst_pol_c, kst_pol_h, hit)
                     hi_max = f_pol * hi0
@@ -295,6 +303,7 @@ def call_from_fork(prof, Soil_zTop, Crop, InitCond, et0, temp_max, temp_min, gro
      c.harvest_index, c.harvest_index_adj) = harvest_index(
         prof, Soil_zTop,
         Crop.Zmin, Crop.Aer, Crop.p_up, Crop.p_lo, Crop.ETadj, Crop.beta, Crop.fshape_w,
+        *stress_constants(Crop.p_up, Crop.p_lo, Crop.fshape_w),
         Crop.PolHeatStress, Crop.Tmax_lo, Crop.Tmax_up, Crop.fshape_b, Crop.PolColdStress,
         Crop.Tmin_up, Crop.Tmin_lo,
         Crop.HIstartCD, Crop.CropType, Crop.dHI_pre, Crop.FloweringCD, Crop.CCmin, Crop.exc,

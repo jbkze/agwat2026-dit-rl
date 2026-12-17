@@ -7,6 +7,9 @@ stored backs up into the compartments above or runs off. The soil profile comes 
 per compartment. Every arithmetic operation keeps the order of the fork, because the results must
 match it bit for bit. The fork computes with numpy scalars, which give inf or nan on a division by
 zero instead of an error, so the port uses numpy's error model.
+
+The fork returns the new water contents in a new array, a copy of the old ones. The port fills an
+array that the caller passes in, so that the daily step needs no allocation.
 """
 
 import numpy as np
@@ -21,20 +24,22 @@ SIGNATURE = (
     b1, f8,                                       # bunds, bund height
     f8[:], f8, f8,                                # flux out (changed in place), deep perc, runoff
     b1,                                           # growing season
+    f8[:],                                        # new th (filled here)
 )
 
 
 @njit(SIGNATURE, cache=True, error_model="numpy")
 def infiltration(ksat, tau, th_s, th_fc, dz,
                  surface_storage, th_fc_adj, th, infl, irr, app_eff, bunds, z_bund,
-                 flux_out, deep_perc0, runoff0, growing_season):
+                 flux_out, deep_perc0, runoff0, growing_season, thnew):
     """Infiltration of one day. Changes `flux_out` in place and returns the same values as the
-    fork: the new water contents (a new array), surface storage, deep percolation, total runoff,
-    infiltration and `flux_out`."""
+    fork: the new water contents (in `thnew`, which may not be `th`), surface storage, deep
+    percolation, total runoff, infiltration and `flux_out`."""
     init_surface_storage = surface_storage
     init_th_fc_adj = th_fc_adj
     init_th = th
-    thnew = th * 1.0
+    for ii in range(th.shape[0]):  # th * 1.0 in the fork
+        thnew[ii] = th[ii] * 1.0
     n_comp = thnew.shape[0]
     infl = max(infl, 0.0)
 
@@ -174,7 +179,8 @@ def infiltration(ksat, tau, th_s, th_fc, dz,
 
 def call_from_fork(prof, surface_storage, th_fc_adj, th, infl, irr, app_eff, bunds, z_bund,
                    flux_out, deep_perc0, runoff0, growing_season):
-    """Drop-in replacement with the fork's arguments: unpacks the profile and calls the port."""
+    """Drop-in replacement with the fork's arguments: unpacks the profile and calls the port with
+    a new array for the new water contents."""
     return infiltration(prof.Ksat, prof.tau, prof.th_s, prof.th_fc, prof.dz,
                         surface_storage, th_fc_adj, th, infl, irr, app_eff, bunds, z_bund,
-                        flux_out, deep_perc0, runoff0, growing_season)
+                        flux_out, deep_perc0, runoff0, growing_season, np.empty(len(th)))

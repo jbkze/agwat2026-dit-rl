@@ -97,13 +97,28 @@ def _block_sum(a, start, n):
         for i in range(start, start + n):
             res += a[i]
         return res
-    r = a[start:start + 8].copy()
+    # the eight running sums as plain variables, so that no array is allocated
+    r0 = a[start]
+    r1 = a[start + 1]
+    r2 = a[start + 2]
+    r3 = a[start + 3]
+    r4 = a[start + 4]
+    r5 = a[start + 5]
+    r6 = a[start + 6]
+    r7 = a[start + 7]
     i = 8
     while i < n - (n % 8):
-        for j in range(8):
-            r[j] += a[start + i + j]
+        k = start + i
+        r0 += a[k]
+        r1 += a[k + 1]
+        r2 += a[k + 2]
+        r3 += a[k + 3]
+        r4 += a[k + 4]
+        r5 += a[k + 5]
+        r6 += a[k + 6]
+        r7 += a[k + 7]
         i += 8
-    res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+    res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
     while i < n:
         res += a[start + i]
         i += 1
@@ -117,7 +132,9 @@ def numpy_sum(a):
 
     numpy halves a block longer than 128 values recursively (at a multiple of 8) and adds the two
     halves. The halving runs here on an explicit stack, because numba cannot cache a recursive
-    function."""
+    function. An array of at most 128 values is one block, summed without the stack."""
+    if a.shape[0] <= 128:
+        return 0.0 + _block_sum(a, 0, a.shape[0])
     starts = np.empty(128, np.int64)
     lengths = np.empty(128, np.int64)
     split = np.zeros(128, np.bool_)
