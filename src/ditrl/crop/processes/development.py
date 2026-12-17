@@ -32,12 +32,9 @@ def growing_degree_day(c, temp_max, temp_min):
 
 
 @njit(cache=True)
-def growth_stage(s, c, growing_season):
-    """The growth stage 1 to 4 in the season, 0 outside it, into the state. A time since planting
+def growth_stage(s, c):
+    """The growth stage 1 to 4, into the state. A time since planting
     that compares with no threshold (not a number) keeps the stage."""
-    if not growing_season:
-        s.growth_stage = 0
-        return
     t_adj = s.dap - s.delayed_cds
     if t_adj <= c.Canopy10Pct:
         s.growth_stage = 1

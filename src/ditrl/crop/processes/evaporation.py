@@ -72,7 +72,7 @@ def _evap_layer(th, evap_z, dz, dzsum, th_s, th_fc, th_dry, n_full,
 
 
 @njit(cache=True)
-def soil_evaporation(s, c, soil, et0, infl, rain, irr, growing_season):
+def soil_evaporation(s, c, soil, et0, infl, rain, irr):
     """Soil evaporation of one day. Changes the water contents and the evaporation stage of the
     state and returns the actual and the potential evaporation (mm)."""
     th, dzsum = s.th, s.dzsum
@@ -102,35 +102,32 @@ def soil_evaporation(s, c, soil, et0, infl, rain, irr, growing_season):
             stage2 = False
 
     # potential soil evaporation (mm/day)
-    if growing_season:
-        t_adj = s.dap - s.delayed_cds
-        ccx_act = s.ccx_act
-        es_pot_max = kex * et0 * (1 - s.ccx_w * (fwcc / 100))
-        es_pot = kex * (1 - s.canopy_cover_adj) * et0
-        # withered canopy
-        if (t_adj > c.Senescence) and (ccx_act > 0):
-            cc = s.canopy_cover
-            if cc > (ccx_act / 2):
-                if cc > ccx_act:
-                    mult = 0.0
-                else:
-                    mult = (ccx_act - cc) / (ccx_act / 2)
+    t_adj = s.dap - s.delayed_cds
+    ccx_act = s.ccx_act
+    es_pot_max = kex * et0 * (1 - s.ccx_w * (fwcc / 100))
+    es_pot = kex * (1 - s.canopy_cover_adj) * et0
+    # withered canopy
+    if (t_adj > c.Senescence) and (ccx_act > 0):
+        cc = s.canopy_cover
+        if cc > (ccx_act / 2):
+            if cc > ccx_act:
+                mult = 0.0
             else:
-                mult = 1.0
-            es_pot = es_pot * (1 - ccx_act * (fwcc / 100) * mult)
-            ccx_act_adj = (1.72 * ccx_act) - c_pow(ccx_act, 2.0) + 0.3 * c_pow(ccx_act, 3.0)
-            es_pot_min = kex * (1 - ccx_act_adj) * et0
-            if es_pot_min < 0:
-                es_pot_min = 0.0
-            if es_pot < es_pot_min:
-                es_pot = es_pot_min
-            elif es_pot > es_pot_max:
-                es_pot = es_pot_max
-        if s.premat_senes:
-            if es_pot > es_pot_max:
-                es_pot = es_pot_max
-    else:
-        es_pot = kex * et0
+                mult = (ccx_act - cc) / (ccx_act / 2)
+        else:
+            mult = 1.0
+        es_pot = es_pot * (1 - ccx_act * (fwcc / 100) * mult)
+        ccx_act_adj = (1.72 * ccx_act) - c_pow(ccx_act, 2.0) + 0.3 * c_pow(ccx_act, 3.0)
+        es_pot_min = kex * (1 - ccx_act_adj) * et0
+        if es_pot_min < 0:
+            es_pot_min = 0.0
+        if es_pot < es_pot_min:
+            es_pot = es_pot_min
+        elif es_pot > es_pot_max:
+            es_pot = es_pot_max
+    if s.premat_senes:
+        if es_pot > es_pot_max:
+            es_pot = es_pot_max
 
     # irrigation wets only part of the surface, unless it rains
     if (irr > 0) and not (rain > 1):

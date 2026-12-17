@@ -12,15 +12,9 @@ from ditrl.crop.pyfloat import numpy_round
 
 
 @njit(cache=True)
-def germination(s, c, soil, gdd, growing_season):
+def germination(s, c, soil, gdd):
     """Whether the crop has germinated, the protection of the seed and the delays in calendar days
     and degree days, into the state."""
-    if not growing_season:
-        s.germination = False
-        s.protected_seed = False
-        s.delayed_cds = 0
-        s.delayed_gdds = 0.0
-        return
     if s.germination:
         return
     # water in the compartments down to the depth that affects germination

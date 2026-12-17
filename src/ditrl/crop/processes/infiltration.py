@@ -14,7 +14,7 @@ from numba import njit
 
 
 @njit(cache=True, error_model="numpy")
-def infiltration(s, soil, flux_out, infl, irr, deep_perc0, runoff0, growing_season):
+def infiltration(s, soil, flux_out, infl, irr, deep_perc0, runoff0):
     """Infiltration of the day's rain `infl` (after runoff) and irrigation `irr` (mm). Changes the
     water contents of the state and `flux_out` (drainage's flux out of each compartment) in place.
     Returns the deep percolation and the runoff of the day, `deep_perc0` and `runoff0` of drainage
@@ -26,8 +26,7 @@ def infiltration(s, soil, flux_out, infl, irr, deep_perc0, runoff0, growing_seas
     infl = max(infl, 0.0)
 
     # irrigation, reduced by the application efficiency
-    if growing_season:
-        infl = infl + (irr * (soil.app_eff / 100))
+    infl = infl + (irr * (soil.app_eff / 100))
 
     # the top compartment takes at most its conductivity, the rest runs off
     if infl > ksat[0]:

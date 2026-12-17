@@ -81,13 +81,11 @@ def _cold_stress(c, gdd):
 
 
 @njit(cache=True, error_model="numpy")
-def transpiration(s, c, soil, rz, et0, co2_current, co2_ref, gdd, growing_season):
+def transpiration(s, c, soil, rz, et0, co2_current, co2_ref, gdd):
     """Transpiration of one day. Changes the water contents, the aeration days, the canopy age, the
     canopy cover (no growth without transpiration) and the ratio of actual to potential
     transpiration of the state, and returns the actual transpiration, the potential one without
     water stress and the potential one (mm)."""
-    if not growing_season:
-        return 0.0, 0.0, 0.0
     th = s.th
     dz, dzsum, th_fc, th_wp, th_s = soil.dz, s.dzsum, soil.th_fc, soil.th_wp, soil.th_s
     lag_aer = c.LagAer

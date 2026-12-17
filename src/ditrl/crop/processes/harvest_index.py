@@ -18,12 +18,9 @@ from ditrl.crop.processes.water_stress import water_stress
 
 
 @njit(cache=True)
-def reference_harvest_index(s, c, growing_season):
+def reference_harvest_index(s, c):
     """The reference harvest index (without stress), whether yield formation has started and the
     share of the lag phase that has passed (%), into the state."""
-    if not growing_season:
-        s.hi_ref = 0.0
-        return
     hi0 = c.HI0
     hi_ini = c.HIini
     t_lin_switch = c.tLinSwitch
@@ -212,14 +209,10 @@ def _hi_adj_post_anthesis(delayed_cds, s_cor1, s_cor2, dap_in, f_pre, cc, fpost_
 
 
 @njit(cache=True, error_model="numpy")
-def harvest_index(s, c, rz, dr, dr_top, et0, temp_max, temp_min, growing_season):
+def harvest_index(s, c, rz, dr, dr_top, et0, temp_max, temp_min):
     """The harvest index of the day with and without its adjustment for stress, into the state,
     with the factors of the adjustment. `dr` and `dr_top` are the depletions of the root zone and
     the top soil at the end of the day (root_zone_water)."""
-    if not growing_season:
-        s.harvest_index = 0.0
-        s.harvest_index_adj = 0.0
-        return
     hit = s.dap - s.delayed_cds - c.HIstartCD - 1
     if not (s.yield_form and (hit >= 0)):
         return  # no build-up outside the yield formation period

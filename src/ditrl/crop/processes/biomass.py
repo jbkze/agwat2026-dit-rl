@@ -10,13 +10,9 @@ from numba import njit
 
 
 @njit(cache=True, error_model="numpy")
-def biomass_accumulation(s, c, tr, tr_pot, et0, growing_season):
+def biomass_accumulation(s, c, tr, tr_pot, et0):
     """The biomass with and without water stress after the day, into the state, from the actual
     and the potential transpiration (mm)."""
-    if not growing_season:
-        s.biomass = 0.0
-        s.biomass_ns = 0.0
-        return
     if s.hi_ref > 0:
         # water productivity in the reproductive stage
         if c.Determinant == 1:

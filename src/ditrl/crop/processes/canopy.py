@@ -76,7 +76,7 @@ def update_ccx_cdc(cc_prev, cdc, ccx, dt):
 
 
 @njit(cache=True, error_model="numpy")
-def canopy_cover(s, c, soil, rz, et0, growing_season):
+def canopy_cover(s, c, soil, rz, et0):
     """Canopy growth or decline of one day, into the state: the canopy cover with and without
     water stress and the values that follow them, the flags of seed protection, crop death and
     premature senescence, and the water stress coefficients."""
@@ -101,17 +101,6 @@ def canopy_cover(s, c, soil, rz, et0, growing_season):
     ccx_early_sen = s.ccx_early_sen
     premat_senes = s.premat_senes
     s.cc_prev = init_cc
-
-    if not growing_season:
-        s.canopy_cover = 0.0
-        s.canopy_cover_adj = 0.0
-        s.canopy_cover_ns = 0.0
-        s.canopy_cover_adj_ns = 0.0
-        s.ccx_w = 0.0
-        s.ccx_act = 0.0
-        s.ccx_w_ns = 0.0
-        s.ccx_act_ns = 0.0
-        return
 
     crop_cc0 = c.CC0
     crop_ccx = c.CCx

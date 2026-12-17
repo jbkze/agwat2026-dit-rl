@@ -45,17 +45,11 @@ def compartment_weights(dzsum, z_cn):
 
 
 @njit(cache=True)
-def runoff(s, soil, precipitation, growing_season):
-    """Runoff and infiltration (mm) of the day's rain, with the field management of the season or
-    of the fallow period."""
-    if growing_season:
-        cn = soil.cn
-        cn_bot = soil.cn_bot
-        cn_top = soil.cn_top
-    else:
-        cn = soil.fallow_cn
-        cn_bot = soil.fallow_cn_bot
-        cn_top = soil.fallow_cn_top
+def runoff(s, soil, precipitation):
+    """Runoff and infiltration (mm) of the day's rain."""
+    cn = soil.cn
+    cn_bot = soil.cn_bot
+    cn_top = soil.cn_top
     if soil.adj_cn:
         # compartments that cover the depth of top soil used to adjust the curve number
         dzsum = s.dzsum

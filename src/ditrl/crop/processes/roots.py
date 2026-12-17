@@ -92,11 +92,8 @@ def root_constants(zmin, pct_zmin, emergence, fshape_r, fshape_ex, layer, dz):
 
 
 @njit(cache=True, error_model="numpy")
-def root_development(s, c, soil, growing_season):
+def root_development(s, c, soil):
     """The rooting depth (m) at the end of the day, into the state."""
-    if not growing_season:
-        s.z_root = 0.0
-        return
     zmin = c.Zmin
     zmax = c.Zmax
     z_ini = c.root_z_ini

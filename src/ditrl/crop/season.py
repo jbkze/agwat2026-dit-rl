@@ -13,7 +13,9 @@ inhibited runoff, and a fruit or grain crop with its calendar in days whose stre
 follow the reference evapotranspiration. `records.check` refuses any other model. Without a water
 table there is no capillary rise and no groundwater inflow, and the field capacities stay as they
 are; with method 5 there is neither pre-irrigation nor net irrigation; without bunds no water stays
-on the surface. The state fields of these processes keep their start values.
+on the surface. The state fields of these processes keep their start values. A season that starts
+at planting ends on the day of maturity, crop death or harvest, so every day of the step lies in
+the growing season.
 
 `ditrl golden compare` checks the step against reference seasons of the fork.
 """
@@ -54,19 +56,15 @@ def _day(s, c, site, rz, t, weather, in_window, harvest_today, last_day, depth, 
     temp_max = weather[1]
     precipitation = weather[2]
     et0 = weather[3]
-    growing_season = in_window and (not s.crop_mature) and (not s.crop_dead)
+    if not (in_window and (not s.crop_mature) and (not s.crop_dead)):
+        raise RuntimeError("a day outside the growing season, which records.check refuses")
 
     # counters and weather of the day
-    if growing_season:
-        s.dap = s.dap + 1
-        gdd = growing_degree_day(c, temp_max, temp_min)
-        s.gdd = gdd
-        s.gdd_cum = s.gdd_cum + gdd
-    else:
-        s.dap = 0
-        gdd = 0.3  # the fork's fixed value outside the season
-        s.gdd_cum = 0.0
-    s.growing_season = growing_season
+    s.dap = s.dap + 1
+    gdd = growing_degree_day(c, temp_max, temp_min)
+    s.gdd = gdd
+    s.gdd_cum = s.gdd_cum + gdd
+    s.growing_season = True
     s.time_step_counter = t
     s.precipitation = precipitation
     s.temp_max = temp_max
@@ -74,63 +72,51 @@ def _day(s, c, site, rz, t, weather, in_window, harvest_today, last_day, depth, 
     s.et0 = et0
 
     # the processes; the root zone of the day is computed once its depth is known
-    root_development(s, c, site, growing_season)
+    root_development(s, c, site)
     deep_perc = drainage(s, site, rz.flux_out)
-    runoff, infl = surface_runoff(s, site, precipitation, growing_season)
+    runoff, infl = surface_runoff(s, site, precipitation)
     update_root_zone(rz, site, s.dzsum, s.z_root, c.Zmin, c.Aer)
-    irr = irrigation(s, c, site, rz, depth, precipitation, runoff, growing_season)
-    deep_perc, runoff, infl = infiltration(s, site, rz.flux_out, infl, irr, deep_perc, runoff,
-                                           growing_season)
-    germination(s, c, site, gdd, growing_season)
-    growth_stage(s, c, growing_season)
-    canopy_cover(s, c, site, rz, et0, growing_season)
-    es_act, es_pot = soil_evaporation(s, c, site, et0, infl, precipitation, irr, growing_season)
-    tr_act, tr_pot_ns, tr_pot = transpiration(s, c, site, rz, et0, co2_now, co2_ref, gdd,
-                                              growing_season)
+    irr = irrigation(s, c, site, rz, depth, precipitation, runoff)
+    deep_perc, runoff, infl = infiltration(s, site, rz.flux_out, infl, irr, deep_perc, runoff)
+    germination(s, c, site, gdd)
+    growth_stage(s, c)
+    canopy_cover(s, c, site, rz, et0)
+    es_act, es_pot = soil_evaporation(s, c, site, et0, infl, precipitation, irr)
+    tr_act, tr_pot_ns, tr_pot = transpiration(s, c, site, rz, et0, co2_now, co2_ref, gdd)
     s.t_pot = tr_pot
     wr, _, dr, dr_top = root_zone_water(rz, site.dz, s.th)  # no process after this changes th
-    reference_harvest_index(s, c, growing_season)
-    biomass_accumulation(s, c, tr_act, tr_pot_ns, et0, growing_season)
-    harvest_index(s, c, rz, dr, dr_top, et0, temp_max, temp_min, growing_season)
+    reference_harvest_index(s, c)
+    biomass_accumulation(s, c, tr_act, tr_pot_ns, et0)
+    harvest_index(s, c, rz, dr, dr_top, et0, temp_max, temp_min)
 
     # yield, and maturity
     s.YieldPot = (s.biomass_ns / 100) * s.harvest_index
-    if growing_season:
-        s.DryYield = (s.biomass / 100) * s.harvest_index_adj
-        s.FreshYield = s.DryYield / (c.YldWC / 100)
-        if s.dap >= c.Maturity:
-            s.crop_mature = True
-        irr_day = irr
-        irr_total = s.irr_cum
-    else:
-        s.DryYield = 0.0
-        s.FreshYield = 0.0
-        s.depletion = dr
-        s.taw = rz.rz_taw
-        irr_day = 0.0
-        irr_total = 0.0
+    s.DryYield = (s.biomass / 100) * s.harvest_index_adj
+    s.FreshYield = s.DryYield / (c.YldWC / 100)
+    if s.dap >= c.Maturity:
+        s.crop_mature = True
 
-    _output_rows(s, t, growing_season, gdd, wr, irr_day, infl, runoff, deep_perc, es_act, es_pot,
-                 tr_act, tr_pot, ws_row, wf_row, cg_row, wst_row)
+    _output_rows(s, t, gdd, wr, irr, infl, runoff, deep_perc, es_act, es_pot, tr_act, tr_pot,
+                 ws_row, wf_row, cg_row, wst_row)
 
     # harvest: the final values once, then the season is finished
     if (s.crop_mature or s.crop_dead or harvest_today) and not s.harvest_flag:
         final[0] = s.DryYield
         final[1] = s.FreshYield
         final[2] = s.YieldPot
-        final[3] = irr_total
+        final[3] = s.irr_cum
         final[4] = t
         s.harvest_flag = True
     return last_day or s.harvest_flag
 
 
 @njit(cache=True, inline="always")
-def _output_rows(s, t, growing_season, gdd, wr, irr, infl, runoff, deep_perc, es_act, es_pot,
-                 tr_act, tr_pot, ws_row, wf_row, cg_row, wst_row):
+def _output_rows(s, t, gdd, wr, irr, infl, runoff, deep_perc, es_act, es_pot, tr_act, tr_pot,
+                 ws_row, wf_row, cg_row, wst_row):
     """The day's rows of the fork's output tables: water storage, water flux, crop growth and
     water stress. Capillary rise and groundwater inflow are zero."""
     ws_row[0] = t
-    ws_row[1] = growing_season
+    ws_row[1] = 1  # in the growing season
     ws_row[2] = s.dap
     ws_row[3:] = s.th
     wf_row[0] = t

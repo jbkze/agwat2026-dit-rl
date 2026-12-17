@@ -99,9 +99,8 @@ def site_record(model) -> np.ndarray:
 
     The compiled code passes arrays from Python with reference counting each time they are passed
     on, while views of a record's fields need none, so the profile is one record with the site's
-    numbers. The curve numbers of the field in the season and in the fallow period and the
-    weighting factor of each compartment replace the soil's curve number and the field's change
-    of it."""
+    numbers. The curve numbers of the field in the season and the weighting factor of each
+    compartment replace the soil's curve number and the field's change of it."""
     p = model._param_struct
     soil, prof, irr = p.Soil, p.Soil.Profile, p.IrrMngt
     n = len(prof.dz)
@@ -113,10 +112,9 @@ def site_record(model) -> np.ndarray:
     values.update({name: getattr(soil, fork) for name, fork, _ in SOIL_FIELDS})
     fields += [("adj_cn", B1)]
     values["adj_cn"] = soil.adj_cn == 1
-    for prefix, fm in (("", p.FieldMngt), ("fallow_", p.FallowFieldMngt)):
-        cn, cn_bot, cn_top = curve_number(float(soil.cn), float(fm.curve_number_adj_pct))
-        fields += [(prefix + "cn", F8), (prefix + "cn_bot", F8), (prefix + "cn_top", F8)]
-        values.update({prefix + "cn": cn, prefix + "cn_bot": cn_bot, prefix + "cn_top": cn_top})
+    cn, cn_bot, cn_top = curve_number(float(soil.cn), float(p.FieldMngt.curve_number_adj_pct))
+    fields += [("cn", F8), ("cn_bot", F8), ("cn_top", F8)]
+    values.update({"cn": cn, "cn_bot": cn_bot, "cn_top": cn_top})
     fields += [(name, dtype) for name, _, dtype in IRRIGATION_FIELDS]
     values.update({name: getattr(irr, fork) for name, fork, _ in IRRIGATION_FIELDS})
     fields += [("evap_time_steps", I8)]
@@ -188,8 +186,8 @@ def check(model, site: np.ndarray, first_site: np.ndarray, first_steps: int) -> 
             p.IrrMngt.irrigation_method != DEPTH_SET_BY_CALLER,
         "more than one season, or a season that does not start at planting":
             clock.n_seasons != 1 or clock.sim_off_season or clock.season_counter != 0,
-        "bunds, mulches or inhibited runoff": any(
-            fm.bunds or fm.mulches or fm.sr_inhb for fm in (p.FieldMngt, p.FallowFieldMngt)),
+        "bunds, mulches or inhibited runoff":
+            p.FieldMngt.bunds or p.FieldMngt.mulches or p.FieldMngt.sr_inhb,
         "a crop calendar in growing degree days (CalendarType 2)": crop.CalendarType != 1,
         "a crop other than a fruit or grain crop (CropType 3)": crop.CropType != 3,
         "ETadj other than 1": crop.ETadj != 1,
