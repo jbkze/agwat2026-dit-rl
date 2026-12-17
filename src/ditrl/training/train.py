@@ -1,8 +1,20 @@
 """Training many agents side by side on one BatchEnv.
 
-The agents of a group share features, actions, decision interval and PPO settings, and may differ in site budget, budget handling, reward, penalty, training years, observation scaling and seed. Each agent gets `envs_per_agent` environments, and a rollout collects `n_steps` samples per agent across them, so the size of an update is the same as with stable-baselines3 and one environment. The default is one environment per agent, as in the campaign: with 16, DRL1 with the stepwise reward learned less in Tunis (8.54 against 9.70 t/ha at 500 mm, 10 seeds), with one it matched stable-baselines3 (9.67). The speed comes from the number of agents in a group, not from environments per agent.
+The agents of a group share features, actions, decision interval and PPO settings, and may differ in
+site budget, budget handling, reward, penalty, training years, observation scaling and seed. Each
+agent gets `envs_per_agent` environments, and a rollout collects `n_steps` samples per agent across
+them, so the size of an update is the same as with stable-baselines3 and one environment. The
+default is one environment per agent, as in the campaign: with 16, DRL1 with the stepwise reward
+learned less in Tunis (8.54 against 9.70 t/ha at 500 mm, 10 seeds), with one it matched
+stable-baselines3 (9.67). The speed comes from the number of agents in a group, not from
+environments per agent.
 
-The rules are those of ditrl.training.sb3, per agent: training stops once the mean yield of the training seasons finished in a block of `block_steps` steps has not beaten the best earlier block by more than `tolerance` for `patience` blocks (never before `min_steps`, at the latest at `max_steps`), a stopped agent is frozen and the policy after its last update is the one tested, and every `eval_every` steps the policy is run on the validation years with deterministic actions for the learning curve.
+The rules are those of ditrl.training.sb3, per agent: training stops once the mean yield of the
+training seasons finished in a block of `block_steps` steps has not beaten the best earlier block by
+more than `tolerance` for `patience` blocks (never before `min_steps`, at the latest at
+`max_steps`), a stopped agent is frozen and the policy after its last update is the one tested, and
+every `eval_every` steps the policy is run on the validation years with deterministic actions for
+the learning curve.
 """
 
 from __future__ import annotations
@@ -153,7 +165,8 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
                 log=print, keep: dict | None = None) -> list[Outcome]:
     """Train every job of the group to its stopping point; returns one Outcome per job. The
     steps of a rollout run compiled (ditrl.training.rollout), and so does the update
-    (ditrl.training.kernels.fused). With a `keep` dict, the trained agents are left in keep["agents"]."""
+    (ditrl.training.kernels.fused). With a `keep` dict, the trained agents are left in
+    keep["agents"]."""
     cfg, rule = group.ppo, group.training
     A, E = len(jobs), group.envs_per_agent
     if cfg.n_steps % E or rule["block_steps"] % E or group.eval_every % E:

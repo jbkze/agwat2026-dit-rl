@@ -1,8 +1,18 @@
 """The PPO update of ditrl.training.kernels.fused on the integrated GPU, with the same bits.
 
-`GpuUpdate.update` does what `fused.update` does, for all agents of a group at once: one work group per agent on the OpenCL device runs its minibatches (ppo_update.cl). The kernels repeat the CPU's floating-point operations in the same order, and tanh, exp and log are the C library's, rebuilt operation by operation (fastmath.cl). The Adam step sizes, which numba computes with float64 powers, are computed on the CPU by the same expressions and passed in.
+`GpuUpdate.update` does what `fused.update` does, for all agents of a group at once: one work group
+per agent on the OpenCL device runs its minibatches (ppo_update.cl). The kernels repeat the CPU's
+floating-point operations in the same order, and tanh, exp and log are the C library's, rebuilt
+operation by operation (fastmath.cl). The Adam step sizes, which numba computes with float64 powers,
+are computed on the CPU by the same expressions and passed in.
 
-One process at a time has the device: a process that finds it busy updates on the CPU instead (`try_update`), which gives the same bits, so with many worker processes the GPU adds to the CPU cores instead of becoming their bottleneck. It is off by default (DITRL_GPU=1 turns it on): on the laptop the GPU shares the power budget of the CPU, so under full load it adds no throughput. Where on, it is used where an OpenCL device is present, the fast math functions match this machine's C library (fused.FASTMATH) and the networks have the shapes the kernels are written for (two hidden layers of 64 units, minibatches of 64). `ditrl batch regress compare` checks the bits as a whole.
+One process at a time has the device: a process that finds it busy updates on the CPU instead
+(`try_update`), which gives the same bits, so with many worker processes the GPU adds to the CPU
+cores instead of becoming their bottleneck. It is off by default (DITRL_GPU=1 turns it on): on the
+laptop the GPU shares the power budget of the CPU, so under full load it adds no throughput. Where
+on, it is used where an OpenCL device is present, the fast math functions match this machine's C
+library (fused.FASTMATH) and the networks have the shapes the kernels are written for (two hidden
+layers of 64 units, minibatches of 64). `ditrl batch regress compare` checks the bits as a whole.
 """
 
 from __future__ import annotations
@@ -123,7 +133,8 @@ class GpuUpdate:
 
 
 class DeviceLock:
-    """A lock file that one process at a time holds while it uses the GPU (taken without waiting)."""
+    """A lock file that one process at a time holds while it uses the GPU (taken without
+    waiting)."""
 
     def __init__(self):
         self.path = Path(tempfile.gettempdir()) / "ditrl-gpu.lock"
@@ -156,7 +167,8 @@ _LOCK = None
 
 
 def try_update(gpu: GpuUpdate, *args) -> bool:
-    """gpu.update(*args) if no other process is using the GPU; False, without updating, if one is."""
+    """gpu.update(*args) if no other process is using the GPU; False, without updating, if one
+    is."""
     global _LOCK
     if _LOCK is None:
         _LOCK = DeviceLock()

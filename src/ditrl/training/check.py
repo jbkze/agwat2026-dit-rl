@@ -86,8 +86,9 @@ def check(plan: Plan, seasons_per_case: int = 6, seed: int = 0) -> bool:
                               f"{done}, obs equal {np.array_equal(obs, bobs[b])}")
                     bad += 1
             steps += 1
+        verdict = "identical" if bad == 0 else f"{bad} differences"
         print(f"{site_name:9s} {obs_set:14s} {constraint:8s} {reward:9s} {budget:5.0f} mm, "
               f"interval {interval}, {'continuous' if continuous else 'discrete'}"
-              f"{', scaled' if scaled else ''}: {'identical' if bad == 0 else f'{bad} differences'}")
+              f"{', scaled' if scaled else ''}: {verdict}")
         ok &= bad == 0
     return ok

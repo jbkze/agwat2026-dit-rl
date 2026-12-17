@@ -1,13 +1,29 @@
 """Matrix products that give the bits of numba's np.dot on float32, without calling BLAS.
 
-numba's np.dot of two matrices calls OpenBLAS (scipy's build, here with the SkylakeX kernels): sgemm when both dimensions of the result exceed 1, sgemv for a matrix times a vector given as an (n, 1) or (1, k) matrix, and sdot when both are 1. For the small matrices of the PPO networks each call costs more in packing, dispatch and the allocated result than in arithmetic. The functions here write into a given array and repeat the summation order of the kernel that BLAS runs:
+numba's np.dot of two matrices calls OpenBLAS (scipy's build, here with the SkylakeX kernels): sgemm
+when both dimensions of the result exceed 1, sgemv for a matrix times a vector given as an (n, 1) or
+(1, k) matrix, and sdot when both are 1. For the small matrices of the PPO networks each call costs
+more in packing, dispatch and the allocated result than in arithmetic. The functions here write into
+a given array and repeat the summation order of the kernel that BLAS runs:
 
-- sgemm (both result dimensions > 1): every element is one fused multiply-add chain over k from zero, `acc = fma(a[i, p], b[p, j], acc)` (`matmul`, `matmul_tn`). This holds for the shapes of the networks but not for all: with 32 or more terms, x @ w differs when the columns of the result leave a remainder of 1 to 8 modulo 16 (the 8-wide tail of the small-matrix kernel), and d @ w.T differs for results of at most 1,200 elements (the small-matrix kernel for a transposed left operand). Those shapes go to np.dot.
-- sgemv "n" (y[m] = x[k] @ w[k, m], `gemv_n`): with at most 48 terms (and not 4) one chain per element; otherwise blocks of 8 terms (then 4, 2, 1), each summed from zero and then added to y, with the first rows (m & 4, m & 8) summing even and odd terms apart, and the last m & 3 rows one chain each.
-- sgemv "t" (y[n] = h[n, k] @ w[k], `gemv_t`): per output an 8-lane (4-lane for the last n & 3 outputs) accumulator over the terms, reduced pairwise at the end.
+- sgemm (both result dimensions > 1): every element is one fused multiply-add chain over k from
+  zero, `acc = fma(a[i, p], b[p, j], acc)` (`matmul`, `matmul_tn`). This holds for the shapes of the
+  networks but not for all: with 32 or more terms, x @ w differs when the columns of the result
+  leave a remainder of 1 to 8 modulo 16 (the 8-wide tail of the small-matrix kernel), and d @ w.T
+  differs for results of at most 1,200 elements (the small-matrix kernel for a transposed left
+  operand). Those shapes go to np.dot.
+- sgemv "n" (y[m] = x[k] @ w[k, m], `gemv_n`): with at most 48 terms (and not 4) one chain per
+  element; otherwise blocks of 8 terms (then 4, 2, 1), each summed from zero and then added to y,
+  with the first rows (m & 4, m & 8) summing even and odd terms apart, and the last m & 3 rows one
+  chain each.
+- sgemv "t" (y[n] = h[n, k] @ w[k], `gemv_t`): per output an 8-lane (4-lane for the last n & 3
+  outputs) accumulator over the terms, reduced pairwise at the end.
 - sdot (`sdot`): four 16-lane accumulators for 64 terms, reduced in a fixed tree.
 
-`dot`, `dot_tn` and `dot_nt` choose as numba does and fall back to np.dot (into the given array, still without allocating) for shapes whose kernel is not reproduced. `python -m ditrl.training.kernels.blas` compares every function with np.dot on random data; the bits hold for this machine's BLAS, which `ditrl batch regress compare` checks as a whole.
+`dot`, `dot_tn` and `dot_nt` choose as numba does and fall back to np.dot (into the given array,
+still without allocating) for shapes whose kernel is not reproduced.
+`python -m ditrl.training.kernels.blas` compares every function with np.dot on random data; the
+bits hold for this machine's BLAS, which `ditrl batch regress compare` checks as a whole.
 """
 
 from __future__ import annotations
@@ -26,8 +42,8 @@ LANES = 16   # floats per vector of the kernel (one AVX-512 register)
 @intrinsic
 def view2d(typingctx, buf, at, rows, cols):
     """buf.reshape(-1)[at:at + rows * cols].reshape(rows, cols) for a C-contiguous array, without
-    bounds checks. numba's reshape calls a C helper (about 20 ns), which matters for the many small views
-    of the update and of act_agent; this view only fills in the array structure."""
+    bounds checks. numba's reshape calls a C helper (about 20 ns), which matters for the many
+    small views of the update and of act_agent; this view only fills in the array structure."""
     if not (isinstance(buf, types.Array) and buf.layout == "C"
             and all(isinstance(t, types.Integer) for t in (at, rows, cols))):
         return None

@@ -1,10 +1,25 @@
 """Many DRL environments at once, on the compiled crop model.
 
-`BatchEnv` steps every season of a batch with one call. Each season has its own budget, budget handling, reward, penalty, training years and observation scaling, so different ablation cells and seeds share one batch, as long as they observe the same features, choose from the same actions and decide at the same interval. Observations, rewards and action masks follow `ditrl.training.env.IrrigationEnv` exactly; `ditrl batch check` compares the two step by step.
+`BatchEnv` steps every season of a batch with one call. Each season has its own budget, budget
+handling, reward, penalty, training years and observation scaling, so different ablation cells and
+seeds share one batch, as long as they observe the same features, choose from the same actions and
+decide at the same interval. Observations, rewards and action masks follow
+`ditrl.training.env.IrrigationEnv` exactly; `ditrl batch check` compares the two step by step.
 
-A season that ends is started again at once from a random year of its own training years, and the step reports its final yield and water use, as a vectorized environment of stable-baselines3 does. With `auto_reset=False` a finished season stays finished, for evaluation on fixed years.
+A season that ends is started again at once from a random year of its own training years, and the
+step reports its final yield and water use, as a vectorized environment of stable-baselines3 does.
+With `auto_reset=False` a finished season stays finished, for evaluation on fixed years.
 
-The crop state of a season after k decisions depends only on its year and on the k depths applied so far, and seasons repeat such beginnings often (over a full training about three quarters of all decision intervals). `BatchEnv` therefore keeps a tree of beginnings: every year is a root and every applied depth leads to a child. A beginning seen for the first time only gets a number; when it comes again, the state the simulation left is stored, and from then on a decision interval that follows this path copies the stored state instead of simulating its days. The stored bytes are the ones the simulation wrote, so the results are the same. Most beginnings of the early, random part of a training never come again, so storing only repeated ones keeps the stored states for the paths that are actually reused. When the stored states fill their space they are dropped (the numbers stay), and when the numbers fill theirs the tree starts again.
+The crop state of a season after k decisions depends only on its year and on the k depths applied so
+far, and seasons repeat such beginnings often (over a full training about three quarters of all
+decision intervals). `BatchEnv` therefore keeps a tree of beginnings: every year is a root and every
+applied depth leads to a child. A beginning seen for the first time only gets a number; when it
+comes again, the state the simulation left is stored, and from then on a decision interval that
+follows this path copies the stored state instead of simulating its days. The stored bytes are the
+ones the simulation wrote, so the results are the same. Most beginnings of the early, random part of
+a training never come again, so storing only repeated ones keeps the stored states for the paths
+that are actually reused. When the stored states fill their space they are dropped (the numbers
+stay), and when the numbers fill theirs the tree starts again.
 """
 
 from __future__ import annotations
@@ -121,9 +136,10 @@ class BatchEnv:
 
     Per season: `budgets` (mm, inf for none; or a list, from which every new season draws its
     budget, so that one policy learns all of them), `constraints` and `rewards` (names as in
-    ditrl.training.env), `penalties`, `dense_weights` (the stepwise relative ET of the dense reward is
-    multiplied by it; 1 is ditrl.training.env's dense reward), `years` (each season draws its seasons from
-    its own list) and optionally `scale` ((mean, std) per season, or None for unscaled seasons)."""
+    ditrl.training.spec), `penalties`, `dense_weights` (the stepwise relative ET of the dense
+    reward is multiplied by it; 1 is IrrigationEnv's dense reward), `years` (each season draws its
+    seasons from its own list) and optionally `scale` ((mean, std) per season, or None for
+    unscaled seasons)."""
 
     def __init__(self, starts: StartStates, features: list[str], interval: int, budgets,
                  constraints, rewards, years, *, depths=None, max_depth=None, penalties=None,
@@ -249,6 +265,8 @@ class BatchEnv:
 
     # --- one decision ----------------------------------------------------------------------------
     def proposed_depth(self, actions) -> np.ndarray:
+        """The depth (mm) every season's action proposes: a depth of the action set, or a
+        continuous action in [-1, 1] (clipped) mapped linearly to 0..max_depth."""
         if self.depths is not None:
             return self.depths[np.asarray(actions, np.int64)]
         a = np.clip(np.asarray(actions, np.float32).reshape(self.n), -1.0, 1.0).astype(np.float64)
@@ -279,7 +297,7 @@ class BatchEnv:
             # StartStates.reset_rows does with numpy
             pairs = [(getattr(b, key), self.table[key]) for key in self.table if key != "last_flux"]
             pairs.append((b.water_flux, self.table["last_flux"]))
-            rows = lambda a: np.ascontiguousarray(a).view(np.uint8).reshape(len(a), -1)  # noqa: E731
+            rows = lambda a: np.ascontiguousarray(a).view(np.uint8).reshape(len(a), -1)  # noqa
             for dst, _ in pairs:
                 if not dst.flags.c_contiguous:
                     raise ValueError("batch arrays must be contiguous")
@@ -294,10 +312,10 @@ class BatchEnv:
                 b.field_season, b.field_fallow, b.irr, b.co2, b.evap_time_steps, b.water_storage,
                 b.water_flux, b.crop_growth, b.water_stress, b.final, b.rz_cache,
                 self.cache_size, self.n_roots, self.node, self.tree, self.tree_count,
-                self.tree_slot, self.tree_state, self.tree_flux, self.tree_t_now, self.tree_finished,
-                self.tree_final, b.state.view(np.uint8).reshape(self.n, -1), b.water_flux[:, 0],
-                b.day_of_month, b.month,
-                self.codes, self.scale_mean, self.scale_std, self.scaled, self.obs)
+                self.tree_slot, self.tree_state, self.tree_flux, self.tree_t_now,
+                self.tree_finished, self.tree_final, b.state.view(np.uint8).reshape(self.n, -1),
+                b.water_flux[:, 0], b.day_of_month, b.month, self.codes, self.scale_mean,
+                self.scale_std, self.scaled, self.obs)
         return self._args
 
 
@@ -316,10 +334,9 @@ def env_step(proposed, rng, budget, used, constraint, reward_kind, penalty, dens
              last_day, t_now, finished, prof, soil, field_season, field_fallow, irr, co2,
              evap_time_steps, water_storage, water_flux, crop_growth, water_stress, final,
              rz_cache, cache_size, n_roots, node, tree, tree_count, tree_slot, tree_state,
-             tree_flux,
-             tree_t_now, tree_finished, tree_final, state_bytes, flux_now, day_of_month, month,
-             codes, scale_mean, scale_std, scaled, obs,
-             reward, done, ended_year, ended_yield, ended_irrigation, ended_dead):
+             tree_flux, tree_t_now, tree_finished, tree_final, state_bytes, flux_now, day_of_month,
+             month, codes, scale_mean, scale_std, scaled, obs, reward, done, ended_year,
+             ended_yield, ended_irrigation, ended_dead):
     """BatchEnv.step for the proposed depths (mm), compiled: budget handling, the days of the
     decision interval, rewards, the restart of finished seasons (random numbers from `rng` in the
     order numpy draws them) and the next observations. Returns True, and changes nothing, if a

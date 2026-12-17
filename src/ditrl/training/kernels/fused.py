@@ -1,12 +1,21 @@
-"""The PPO update of ditrl.training.ppo as one compiled function, parallel over agents.
+"""The compiled numerics of ditrl.training.ppo.Agents: network passes, PPO update and actions.
 
-torch spends most of an update on the fixed cost of many small operations. Here each agent's minibatch update (forward pass, the gradients of the clipped surrogate and the value loss written out by hand, gradient-norm clipping and Adam) runs as one compiled loop, and the agents run on all cores at once. An agent has about 10,000 parameters, which stay in the processor's cache for its whole update.
+torch spends most of an update on the fixed cost of many small operations. Here each agent's
+minibatch update (forward pass, the gradients of the clipped surrogate and the value loss written
+out by hand, gradient-norm clipping and Adam) runs as one compiled loop, and the agents run on all
+cores at once. An agent has about 10,000 parameters, which stay in the processor's cache for its
+whole update.
 
-Nothing is allocated per minibatch: every agent gets its workspaces once per update, and the layers write into slots of them. The matrix products are those of ditrl.training.kernels.blas, which give the bits of numba's np.dot (OpenBLAS) without calling it, and tanh and exp come from ditrl.training.kernels.fastmath where a quick check at import finds that it gives the C library's bits. The update and act_agent therefore give the same bits as with np.dot, np.tanh and np.exp.
+Nothing is allocated per minibatch: every agent gets its workspaces once per update, and the layers
+write into slots of them. The matrix products are those of ditrl.training.kernels.blas, which give
+the bits of numba's np.dot (OpenBLAS) without calling it, and tanh, exp and log come from
+ditrl.training.kernels.fastmath where a quick check at import finds that it gives the C library's
+bits. The update and the actions therefore give the same bits as with np.dot, np.tanh, np.exp and
+np.log.
 
-Parameters of all agents live in flat float32 arrays, one row per agent (`Layout` gives the offset of every weight and bias), so that torch can read the same memory for sampling actions. `ditrl batch check` compares this update with torch's automatic gradients.
-
-The entropy bonus is not implemented: every method of the plan uses ent_coef 0, and a group with another value is refused.
+The parameters of agent a are row a of the flat arrays pi and vf, laid out as ppo.Layout describes
+them (the sizes and offsets arguments). `ditrl batch regress compare` checks the bits of training as
+a whole.
 """
 
 from __future__ import annotations
@@ -41,8 +50,8 @@ def _libm_log(x):
 
 @njit(cache=True)
 def _fastmath_mismatches(x):
-    """Values of x for which ditrl.training.kernels.fastmath's tanh, exp or log gives other bits than numba's
-    np.tanh, np.exp or np.log (the C library)."""
+    """Values of x for which fastmath's tanh, exp or log gives other bits than numba's np.tanh,
+    np.exp or np.log (the C library)."""
     t = np.empty_like(x)
     fastmath.tanh32_into(x, t)
     bad = 0
@@ -81,9 +90,9 @@ def _fastmath_agrees() -> bool:
     return not fastmath.HAS_AVX512 or _wide_tanh_mismatches(x) == 0
 
 
-# The tanh of the hidden layers and every exp of the update and of act_agent: fastmath where it
-# gives the C library's bits, else the library. numba compiles the choice into its cache, so after
-# a change of DITRL_FASTMATH (or of the C library) the cache must be cleared.
+# The tanh of the hidden layers and every exp and log of the update and the actions: fastmath
+# where it gives the C library's bits, else the library. numba compiles the choice into its cache,
+# so after a change of DITRL_FASTMATH (or of the C library) the cache must be cleared.
 FASTMATH = _fastmath_agrees()
 if not FASTMATH:
     tanh_into = _libm_tanh_into
@@ -426,10 +435,11 @@ def sample_orders(keys, orders):
 
 @njit(cache=True)
 def advantages(rewards, values, dones, last_values, gamma, gamma_lam, adv, ret):
-    """ditrl.training.ppo.advantages (generalized advantage estimation) for rollout buffers
-    [T, A, E] and the values after them [A, E], written to adv and ret [A, T * E], the order of
-    the samples in FusedAgents.update. torch's float32 operations in the same order: gamma and
-    gamma * lam (computed in float64, as Python does) are float32."""
+    """Generalized advantage estimation in stable-baselines3's form (a done step does not
+    bootstrap from the next value) for rollout buffers [T, A, E] and the values after them [A, E],
+    written to adv and ret [A, T * E], the order of the samples in the update. The float32
+    operations of the earlier torch version in the same order: gamma and gamma * lam (computed in
+    float64, as Python does) are float32."""
     n_steps, n_agents, envs = rewards.shape
     for a in range(n_agents):
         for e in range(envs):

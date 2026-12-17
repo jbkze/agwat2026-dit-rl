@@ -1,10 +1,18 @@
 """DRL jobs of the plan, trained in groups with the batched trainer.
 
-    ditrl --runs runs/batch batch run <selection> [--max-agents N] [--envs-per-agent E] [--workers W]
+    ditrl --runs runs/batch batch run <selection> [--max-agents N] [--envs-per-agent E]
+                                                  [--workers W]
 
-The DRL jobs of the selection are grouped by what the agents of a group must share (site, features, actions, decision interval, PPO settings, stopping rule, evaluation interval), every group is trained by ditrl.training.train, and every job gets the same files as a job of `ditrl run`, so `ditrl export` and the reports read them unchanged. Its weights are in model.npz instead of model.zip. Finished jobs are skipped; a group is trained again only for its unfinished jobs.
+The DRL jobs of the selection are grouped by what the agents of a group must share (site, features,
+actions, decision interval, PPO settings, stopping rule, evaluation interval), every group is
+trained by ditrl.training.train, and every job gets the same files as a job of `ditrl run`, so
+`ditrl export` and the reports read them unchanged. Its weights are in model.npz instead of
+model.zip. Finished jobs are skipped; a group is trained again only for its unfinished jobs.
 
-With `--workers W`, W processes train the groups side by side, each on one thread. Processes scale better than threads (on the laptop 43,500 against 25,000 agent steps per second). The groups do not depend on W, so the results do not either: an agent's random numbers depend on the group it is trained in, which only `--max-agents` and the plan decide.
+With `--workers W`, W processes train the groups side by side, each on one thread. Processes scale
+better than threads (on the laptop 43,500 against 25,000 agent steps per second). The groups do not
+depend on W, so the results do not either: an agent's random numbers depend on the group it is
+trained in, which only `--max-agents` and the plan decide.
 """
 
 from __future__ import annotations
@@ -17,14 +25,14 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
 
-from ditrl.training.ppo import PPOConfig
-from ditrl.training.train import AgentJob, Group, train_group
 from ditrl.crop.season import StartStates
-from ditrl.training.observations import resolve
 from ditrl.plan import Job, Plan
 from ditrl.runner import LOG_FORMAT, manifest
 from ditrl.store import RESULT, Store, write_csv, write_json
 from ditrl.tasks import year_split
+from ditrl.training.observations import resolve
+from ditrl.training.ppo import PPOConfig
+from ditrl.training.train import AgentJob, Group, train_group
 
 log = logging.getLogger("ditrl")
 PPO_KEYS = ("learning_rate", "n_steps", "batch_size", "n_epochs", "gamma", "gae_lambda",
@@ -78,12 +86,12 @@ def _write(job: Job, outcome, store: Store, group: Group, envs: int, seconds: fl
         write_json(out / "scale.json", {"mean": outcome.scale[0].tolist(),
                                         "std": outcome.scale[1].tolist()})
     params = {k: getattr(group.ppo, k) for k in PPO_KEYS}
-    params.update(net_arch=str(list(group.ppo.net_arch)), algorithm="batched PPO (ditrl.batch)",
-                  envs_per_agent=envs, seed=job.seed)
+    params.update(net_arch=str(list(group.ppo.net_arch)),
+                  algorithm="batched PPO (ditrl.training)", envs_per_agent=envs, seed=job.seed)
     write_json(out / "hyperparameters.json", params)
-    np.savez_compressed(out / "model.npz", policy=agents.pi_flat[index], value=agents.vf_flat[index],
-                        log_std=agents.log_std[index], policy_sizes=agents.pi_layout.sizes,
-                        value_sizes=agents.vf_layout.sizes)
+    np.savez_compressed(out / "model.npz", policy=agents.pi_flat[index],
+                        value=agents.vf_flat[index], log_std=agents.log_std[index],
+                        policy_sizes=agents.pi_layout.sizes, value_sizes=agents.vf_layout.sizes)
     result = {"steps_trained": outcome.steps_trained, "stopped_by": outcome.stopped_by,
               "resumed_at": 0,
               "test_mean_yield_t_ha": float(np.mean([s["yield_t_ha"] for s in seasons["test"]])),

@@ -1,25 +1,25 @@
 """Bit-exact, inlinable float32 tanh, exp and log for numba.
 
 Inside numba, np.tanh, np.exp and np.log on a float32 call the C library's tanhf, expf and logf. On
-Windows that is ucrtbase.dll, an opaque call of about 7 ns that LLVM can neither inline nor vectorize.
-Training must stay bit for bit the same, so a faster version has to return the same bits as the
-library for every one of the 2^32 inputs.
+Windows that is ucrtbase.dll, an opaque call of about 7 ns that LLVM can neither inline nor
+vectorize. Training must stay bit for bit the same, so a faster version has to return the same bits
+as the library for every one of the 2^32 inputs.
 
 None of the library functions is correctly rounded, so computing an accurate value and rounding it
 does not reproduce them: tanhf rounds the wrong way for about 4.3 million inputs (errors up to 1.24
 ulp, because it computes in float32), expf for about 23 thousand (it computes in float64 with a
 cubic, so only results very close to a rounding midpoint go wrong), and logf for about 211 thousand
 (it computes in float32, with the leading terms split in a high and a low part). Instead this module
-repeats, operation by operation, the code path that ucrtbase 10.0.26100 takes on a CPU with FMA, read
-from its machine code:
+repeats, operation by operation, the code path that ucrtbase 10.0.26100 takes on a CPU with FMA,
+read from its machine code:
 
 - tanhf works in float32 throughout. Below 2^-13 it returns x. Up to 1 it returns
-  x + x^3 P(x^2) / Q(x^2), with one rational for |x| < 0.9 and another for 0.9 <= |x| <= 1. Up to 10 it
-  returns 1 - 2 / (exp(2|x|) + 1), with exp(2|x|) from a 32-entry table of 2^(j/32), split in a high and a
-  low part, and a cubic. Above 10 it returns +-1.
-- expf works in float64: x * 64/ln2 rounded to an integer n, a remainder r, a cubic for exp(r) - 1, a
-  64-entry table of 2^(j/64), and one rounding to float32 at the end. Results beyond the float32 range
-  are inf or 0.
+  x + x^3 P(x^2) / Q(x^2), with one rational for |x| < 0.9 and another for 0.9 <= |x| <= 1. Up to
+  10 it returns 1 - 2 / (exp(2|x|) + 1), with exp(2|x|) from a 32-entry table of 2^(j/32), split in
+  a high and a low part, and a cubic. Above 10 it returns +-1.
+- expf works in float64: x * 64/ln2 rounded to an integer n, a remainder r, a cubic for exp(r) - 1,
+  a 64-entry table of 2^(j/64), and one rounding to float32 at the end. Results beyond the float32
+  range are inf or 0.
 - logf works in float32. Denormal inputs are first scaled to normal numbers. For |x - 1| < 1/16 it
   returns 2 atanh(u / (2 + u)), u = x - 1, as v + v^3 (1/12 + v^2/80) with v = 2u / (2 + u).
   Otherwise it writes x = 2^e * 2f with f in [1/2, 1), rounds f to the nearest point c of the grid
@@ -32,10 +32,10 @@ The same float32 or float64 operations in the same order, with fused multiply-ad
 uses them, give the same bits. All the branches of the library are computed and selected instead of
 jumped to, so a loop over an array can be vectorized (tanh32_into, exp32_into, log32_into and
 tanh32_array are such loops, and tanh32, exp32 or log32 inside a simple loop of the caller's
-vectorize too). Another C library (glibc on Linux, a ucrtbase
-of another version, a CPU without FMA, where ucrtbase takes a different path) can round differently;
-`verify()` and `verify_log()` compare the functions with the library over all 2^32 inputs and must
-report 0 mismatches before the functions replace np.tanh, np.exp and np.log on that machine.
+vectorize too). Another C library (glibc on Linux, a ucrtbase of another version, a CPU without FMA,
+where ucrtbase takes a different path) can round differently; `verify()` and `verify_log()` compare
+the functions with the library over all 2^32 inputs and must report 0 mismatches before the
+functions replace np.tanh, np.exp and np.log on that machine.
 
 fastmath.cl holds the same three functions in OpenCL C, operation by operation, for the GPU.
 """
@@ -153,7 +153,8 @@ _EXP2_32_LO = np.array([
 ], np.uint32).view(np.float32)
 
 # expf constants: 64/ln2, ln2/64, the cubic's coefficients 1/2 and 1/6, the overflow and underflow
-# limits of x * 64/ln2, and 1.5 * 2^52, which rounds a float64 to an integer when added and subtracted.
+# limits of x * 64/ln2, and 1.5 * 2^52, which rounds a float64 to an integer when added and
+# subtracted.
 _INV_LN2_64 = _f64(0x40571547652B82FE)
 _LN2_64 = _f64(0x3F862E42FEFA39EF)
 _C2 = _f64(0x3FC5555555555555)
@@ -269,7 +270,8 @@ _LN2_HI, _LN2_LO = _f32(0x3F317000), _f32(0x3805FDF4)
 _THIRD = _f32(0x3EAAAAAB)
 _TWELFTH, _EIGHTIETH = _f32(0x3DAAAAAB), _f32(0x3C4CCCCD)
 _SIXTEENTH = _f32(0x3D800000)
-# For c = 1/2 + j/256, j = 0..128: 1/c, and log(2c) in a high part (last 12 bits zero) and a low part.
+# For c = 1/2 + j/256, j = 0..128: 1/c, and log(2c) in a high part (last 12 bits zero) and a low
+# part.
 _LOG_INV = np.array([
     0x40000000, 0x3FFE03F8, 0x3FFC0FC1, 0x3FFA232D, 0x3FF83E10, 0x3FF6603E, 0x3FF4898D, 0x3FF2B9D6,
     0x3FF0F0F1, 0x3FEF2EB7, 0x3FED7304, 0x3FEBBDB3, 0x3FEA0EA1, 0x3FE865AC, 0x3FE6C2B4, 0x3FE52598,
@@ -548,7 +550,8 @@ def _tanh32_vec(typingctx, src, dst):
 @njit(cache=True)
 def tanh32_vec_into(src, dst):
     """dst[i] = tanh32(src[i]) for contiguous 1-D float32 arrays, 16 values per AVX-512 register.
-    The same operations as tanh32 in the same order, so the same bits; needs AVX-512 (HAS_AVX512)."""
+    The same operations as tanh32 in the same order, so the same bits; needs AVX-512
+    (HAS_AVX512)."""
     _tanh32_vec(src, dst)
 
 
