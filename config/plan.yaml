@@ -61,7 +61,7 @@ prices:
 #   normalize         fixed mean/std scaling of the observation, estimated from
 #                     `normalize_seasons` seasons of random decisions on the training years
 #   training          when training stops: it runs until the mean yield of the training seasons
-#                     stops rising (see drl.py); evaluation data play no part in it
+#                     stops rising (see training/sb3.py); evaluation data play no part in it
 #   eval_every        steps between two evaluations on the validation years (learning curves)
 #   ppo               keyword arguments for PPO; empty = library defaults
 # Rule keys

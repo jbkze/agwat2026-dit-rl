@@ -212,4 +212,4 @@ E7 needs no new training. It computes the profit per test year from yield and wa
 | R2#5 path to the field | E5 (observation noise) | 2 |
 | R3#3 actions at 100-200 mm | E4, action logs of E1 | 1 (actions), 2 (cause) |
 | R3#4 ablation | E2 | 1 |
-| R3#6 masking pseudocode | `src/ditrl/env.py`, method `action_masks` | 1 |
+| R3#6 masking pseudocode | `src/ditrl/training/env.py`, method `action_masks` | 1 |
