@@ -6,6 +6,7 @@
     runs.py        one run, many runs side by side (port or compiled), runs over processes
     yields.py      yield models: AquaCrop-OSPy, and the compiled crop model for many schedules
     cache.py       season states by the decisions that led to them, for the compiled model
+    __main__.py    a quick self-check (python -m ditrl.getoptis)
 """
 
 from ditrl.getoptis.algorithm import MatlabRandom, Result, Settings
