@@ -22,21 +22,21 @@ DONE, EVALUATE, MASKED = 0, 1, 2
 def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale, n_blocks,
             yields, n_yields, events, n_events,
             pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, continuous, agent_rng,
-            depths, max_depth, env_rng, env_args,
-            buf_obs, buf_actions_d, buf_actions_c, buf_logp, buf_values, buf_rewards, buf_dones,
-            buf_masks, obs_now, node, tree_count, act_tree, act_out, act_lse, act_value,
-            act_count):
+            depths, max_depth, env_rng, env_args, budget, used, constraint, finished, env_obs, node,
+            tree_count, buf_obs, buf_actions_d, buf_actions_c, buf_logp, buf_values, buf_rewards, buf_dones,
+            buf_masks, obs_now, act_tree, act_out, act_lse, act_value, act_count):
     """Steps t_start .. n_steps-1 of a rollout. Returns (status, next step, steps so far).
 
     `rule` is (block_steps, tolerance, patience, min_steps). A block of the stopping rule is
     written to events[k] as (agent, step, seasons, mean, best, stopped); obs_now[S, n_obs] is the
-    observation before the next step and is updated."""
+    observation before the next step and is updated. env_args are BatchEnv.compiled_args();
+    budget, used, constraint, finished, env_obs, node and tree_count are the BatchEnv arrays of
+    those names (finished: batch.finished, env_obs: obs) that env_step changes."""
     block_steps, tolerance, patience, min_steps = rule
     n_agents = pi.shape[0]
     n = n_agents * envs
     n_obs = obs_now.shape[1]
     n_act = depths.shape[0] if not continuous else 1
-    budget, used, constraint, finished = env_args[0], env_args[1], env_args[2], env_args[24]
     obs3 = np.empty((n_agents, envs, n_obs), np.float32)
     masks = np.zeros((n_agents, envs, max(n_act, 1)), np.bool_)
     uniforms = np.empty((n_agents, envs), np.float32)
@@ -160,7 +160,7 @@ def collect(t_start, n_steps, envs, steps, eval_every, rule, active, best, stale
             a, e = b // envs, b % envs
             buf_rewards[t, a, e] = np.float32(reward[b])
             buf_dones[t, a, e] = np.float32(1.0) if done[b] else np.float32(0.0)
-        obs_now[:, :] = env_args[-1]
+        obs_now[:, :] = env_obs
         steps += envs
         for b in range(n):
             if done[b]:

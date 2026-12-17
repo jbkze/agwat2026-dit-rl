@@ -215,10 +215,11 @@ def train_group(starts: StartStates, group: Group, jobs: list[AgentJob], seed: i
                 yields, n_yields, events, n_events, agents.pi_flat, agents.vf_flat,
                 agents.log_std, agents.pi_layout.sizes, agents.pi_layout.offsets,
                 agents.vf_layout.sizes, agents.vf_layout.offsets, continuous, agents.rng, depths,
-                max_depth, env.rng, env.compiled_args(), bufs["obs"], bufs["actions_d"],
+                max_depth, env.rng, env.compiled_args(), env.budget, env.used, env.constraint,
+                env.finished, env.obs, env.node, env.tree_count, bufs["obs"], bufs["actions_d"],
                 bufs["actions_c"], bufs["log_probs"], bufs["values"], bufs["rewards"],
-                bufs["dones"], bufs["masks"], obs, env.node, env.tree_count, act_tree,
-                act_out, act_lse, act_value, act_count)
+                bufs["dones"], bufs["masks"], obs, act_tree, act_out, act_lse, act_value,
+                act_count)
             t_rollout += time.perf_counter() - tr
             if status == MASKED:
                 raise RuntimeError("a masked depth was proposed")
