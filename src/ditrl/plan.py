@@ -106,7 +106,7 @@ class Plan:
             pooled = bool(cfg.get("budget_pool"))
             if pooled:
                 # one agent for all budgets of the experiment: each training season draws one of
-                # them, and the tests use every one (batched trainer only, ditrl.batch.run)
+                # them, and the tests use every one (batched trainer only, ditrl.training.run)
                 cfg = {**cfg, "budget_pool": [float(b) for b in budgets]}
                 job_budgets = [None]
             job_seeds = seeds[:1] if is_rule else seeds   # rules are deterministic

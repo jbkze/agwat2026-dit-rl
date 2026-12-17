@@ -10,8 +10,8 @@ from collections.abc import Callable
 
 import numpy as np
 
-from ditrl.env import IrrigationEnv
-from ditrl.sites import season_result
+from ditrl.training.env import IrrigationEnv
+from ditrl.crop.fork import season_result
 
 Rule = Callable[[IrrigationEnv], float]   # depth in mm for the current decision
 

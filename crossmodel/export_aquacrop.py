@@ -22,7 +22,7 @@ import pandas as pd
 
 from ditrl.paths import PLAN, REPO
 from ditrl.plan import Plan
-from ditrl.sites import load_weather, new_model, simulate_schedule
+from ditrl.crop.fork import load_weather, new_model, simulate_schedule
 from aquacrop import IrrigationManagement  # noqa: I001  (after ditrl, which prepares the import)
 
 OUT = Path(__file__).parent / "out"

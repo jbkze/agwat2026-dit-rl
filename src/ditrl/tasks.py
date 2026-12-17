@@ -21,8 +21,10 @@ from pathlib import Path
 
 import numpy as np
 
-from ditrl import drl, oracle, rules
-from ditrl.env import EnvSpec, IrrigationEnv
+from ditrl import rules
+from ditrl.oracle import pymoo_ga
+from ditrl.training import sb3
+from ditrl.training.env import EnvSpec, IrrigationEnv
 from ditrl.plan import Job, Plan
 from ditrl.store import Store, read_csv, read_json, write_csv, write_json
 
@@ -55,19 +57,19 @@ def run_drl(job: Job, plan: Plan, out: Path, store: Store) -> dict:
     if resume and (resume / "scale.json").exists():
         spec = replace(spec, scale=read_json(resume / "scale.json"))
     elif job.config.get("normalize"):
-        spec = replace(spec, scale=drl.observation_scale(spec, job.config["normalize_seasons"],
+        spec = replace(spec, scale=sb3.observation_scale(spec, job.config["normalize_seasons"],
                                                          job.seed))
     if spec.scale is not None:
         write_json(out / "scale.json", spec.scale)
-    model, curve, blocks, training = drl.train(spec, replace(spec, years=val_years), job.config,
+    model, curve, blocks, training = sb3.train(spec, replace(spec, years=val_years), job.config,
                                                job.seed, out, resume)
     if resume and (resume / "learning.csv").exists():   # the earlier round's curve comes first
         earlier = read_csv(resume / "learning.csv").drop_duplicates("step", keep="last")
         curve = earlier.to_dict("records") + curve
     write_csv(out / "learning.csv", curve)
     write_csv(out / "convergence.csv", blocks)
-    seasons = {"test": drl.evaluate(model, spec, test_years),
-               "val": drl.evaluate(model, spec, val_years)}
+    seasons = {"test": sb3.evaluate(model, spec, test_years),
+               "val": sb3.evaluate(model, spec, val_years)}
     write_seasons(out, seasons)
     return {**training, **summary(seasons)}
 
@@ -95,7 +97,7 @@ def run_rule(job: Job, plan: Plan, out: Path, store: Store) -> dict:
 
 
 def run_oracle(job: Job, plan: Plan, out: Path, store: Store) -> dict:
-    res = oracle.optimize(plan.sites[job.site], job.years, float(job.budget), job.config, job.seed)
+    res = pymoo_ga.optimize(plan.sites[job.site], job.years, float(job.budget), job.config, job.seed)
     write_csv(out / "history.csv", res.history)
     result = asdict(res)
     result.pop("history")
@@ -112,7 +114,7 @@ def run_evaluate(job: Job, plan: Plan, out: Path, store: Store) -> dict:
     spec = env_spec(job, plan, test_years)
     if (source / "scale.json").exists():
         spec = replace(spec, scale=read_json(source / "scale.json"))
-    seasons = {"test": drl.evaluate(drl.load(spec, source / "model.zip"), spec, test_years,
+    seasons = {"test": sb3.evaluate(sb3.load(spec, source / "model.zip"), spec, test_years,
                                     seed=job.seed)}
     write_seasons(out, seasons)
     return summary(seasons)

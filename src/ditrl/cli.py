@@ -8,7 +8,7 @@
     ditrl assets  stage | export | check       paper figures, tables and macros from results/
     ditrl golden  record | compare [--ports]   reference seasons of the crop model, compiled ports
     ditrl speed   [--with-golden]              seasons per second, fork against compiled step
-    ditrl batch   check | run <selection>      DRL training in batches of agents (ditrl.batch)
+    ditrl batch   check | run <selection>      DRL training in batches of agents (ditrl.training)
     ditrl batch   regress record | compare     reference trainings of the batched trainer
     ditrl getoptis oracle [--workers N]        GET-OPTIS oracle of every year and budget
     ditrl cma     oracle [--workers N]         CMA-ES oracle of every year, budget, action space
@@ -82,7 +82,7 @@ def cmd_assets(args) -> None:
 
 
 def cmd_golden(args) -> None:
-    from ditrl import golden
+    from ditrl.crop import golden
     plan = Plan.load(args.plan)
     if args.action == "record":
         golden.record(plan)
@@ -91,13 +91,13 @@ def cmd_golden(args) -> None:
     if compiled_season:
         ports = []
     else:
-        from ditrl.compiled import PORTS
+        from ditrl.crop.fork import PORTS
         ports = args.ports or sorted(PORTS)
     raise SystemExit(0 if golden.compare(plan, ports, compiled_season) else 1)
 
 
 def cmd_speed(args) -> None:
-    from ditrl import speed
+    from ditrl.crop import speed
     report = speed.run(Plan.load(args.plan), args.runs / "speed", args.with_golden)
     checks = report.get("golden", {})
     golden_ok = checks.get("ports_identical", True) and checks.get("compiled_step_identical", True)
@@ -108,10 +108,10 @@ def cmd_speed(args) -> None:
 def cmd_batch(args) -> None:
     plan = Plan.load(args.plan)
     if args.action == "check":
-        from ditrl.batch.check import check
+        from ditrl.training.check import check
         raise SystemExit(0 if check(plan) else 1)
     if args.action == "regress":
-        from ditrl.batch import regress
+        from ditrl.training import regress
         if args.selection == ["record"]:
             regress.record(plan)
             return
@@ -120,22 +120,22 @@ def cmd_batch(args) -> None:
         raise SystemExit("batch regress needs record or compare")
     if not args.selection:
         raise SystemExit("batch run needs a selection (stages and/or experiment names)")
-    from ditrl.batch.run import run
+    from ditrl.training.run import run
     run(plan, Store(args.runs), args.selection, args.max_agents, args.envs_per_agent,
         args.workers)
 
 
 def cmd_getoptis(args) -> None:
-    from ditrl import getoptis_oracle
-    left = getoptis_oracle.run(Plan.load(args.plan), args.runs / "getoptis", args.workers,
-                               args.limit, args.shard)
+    from ditrl.oracle import getoptis
+    left = getoptis.run(Plan.load(args.plan), args.runs / "getoptis", args.workers, args.limit,
+                        args.shard)
     raise SystemExit(0 if left == 0 or args.limit else 3)
 
 
 def cmd_cma(args) -> None:
-    from ditrl import getoptis_oracle
-    left = getoptis_oracle.run(Plan.load(args.plan), args.runs / "cma", args.workers,
-                               args.limit, args.shard, section="cma_oracle")
+    from ditrl.oracle import getoptis
+    left = getoptis.run(Plan.load(args.plan), args.runs / "cma", args.workers, args.limit,
+                        args.shard, section="cma_oracle")
     raise SystemExit(0 if left == 0 or args.limit else 3)
 
 
@@ -178,7 +178,7 @@ def main() -> None:
     speed.add_argument("--with-golden", action="store_true",
                        help="first record the reference seasons here and compare ports and step")
     speed.set_defaults(func=cmd_speed)
-    batch = commands.add_parser("batch", help="DRL training in batches of agents (ditrl.batch)")
+    batch = commands.add_parser("batch", help="DRL training in batches of agents (ditrl.training)")
     batch.add_argument("action", choices=["check", "run", "regress"])
     batch.add_argument("selection", nargs="*", help="run: stages and/or experiment names")
     batch.add_argument("--max-agents", type=int, default=256, help="agents per group at most")
