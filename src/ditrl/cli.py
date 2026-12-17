@@ -26,6 +26,7 @@ for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUME
     os.environ.setdefault(_var, "1")
 
 import argparse  # noqa: E402
+import sys  # noqa: E402
 from collections import Counter  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -34,6 +35,35 @@ from ditrl.plan import Plan, shard  # noqa: E402
 from ditrl.store import Store  # noqa: E402
 
 RESERVED_CORES = 2   # default workers: all cores but these, for the system and the main process
+
+
+def usable_cpus() -> int:
+    """CPUs this process may run on (a container or taskset may allow fewer than the machine has)."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:   # macOS
+        return os.cpu_count() or 1
+
+
+def fast_cores() -> int:
+    """Cores that carry the heavy work: on Apple silicon the performance cores
+    (hw.perflevel0.physicalcpu; the efficiency cores are about half as fast, and a process on one
+    of them holds up the others at the end), elsewhere every CPU this process may use."""
+    if sys.platform == "darwin":
+        import subprocess
+        try:
+            out = subprocess.run(["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            return max(1, int(out))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return usable_cpus()
+
+
+def _batch_workers() -> int:
+    if sys.platform == "darwin":
+        return fast_cores()
+    return max(1, usable_cpus() - RESERVED_CORES)
 
 
 def _shard_arg(text: str) -> tuple[int, int]:
@@ -116,8 +146,10 @@ def cmd_batch(args) -> None:
     if not args.selection:
         raise SystemExit("batch run needs a selection (stages and/or experiment names)")
     from ditrl.training.run import run
-    run(plan, Store(args.runs), args.selection, args.max_agents, args.envs_per_agent,
-        args.workers)
+    workers = args.workers or _batch_workers()
+    threads = args.threads or max(1, usable_cpus() // max(1, workers))
+    run(plan, Store(args.runs), args.selection, args.max_agents, args.envs_per_agent, workers,
+        threads)
 
 
 def cmd_oracle(args) -> None:
@@ -173,8 +205,12 @@ def main() -> None:
     batch.add_argument("action", choices=["check", "run", "regress"])
     batch.add_argument("selection", nargs="*", help="run: stages and/or experiment names")
     batch.add_argument("--max-agents", type=int, default=256, help="agents per group at most")
-    batch.add_argument("--workers", type=int, default=1,
-                       help="run: processes that train groups side by side, one thread each")
+    batch.add_argument("--workers", type=int,
+                       help="run: processes that train groups side by side (default: one per "
+                            "performance core on Apple silicon, else all cores but two)")
+    batch.add_argument("--threads", type=int,
+                       help="run: threads of each process (default: the cores divided among "
+                            "the processes)")
     batch.add_argument("--envs-per-agent", type=int, default=1,
                        help="1 collects as stable-baselines3 does; more changed learning "
                             "with the stepwise reward")
