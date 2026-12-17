@@ -47,6 +47,8 @@ def year_split(job: Job, plan: Plan) -> tuple[list[int], list[int], list[int]]:
 
 
 def run_drl(job: Job, plan: Plan, out: Path, store: Store) -> dict:
+    if job.config.get("budget_pool") or "dense_weight" in job.config:
+        raise ValueError(f"{job.id}: budget pools and reward weights need `ditrl batch run`")
     train_years, val_years, test_years = year_split(job, plan)
     spec = env_spec(job, plan, train_years)
     resume = store.resumable(job)

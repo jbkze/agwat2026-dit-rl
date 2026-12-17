@@ -103,11 +103,18 @@ class Plan:
             cfg = self.method(method, site.name, exp.get("overrides"))
             is_rule = "rule" in cfg
             job_budgets = [None] if cfg.get("unlimited") else budgets
+            pooled = bool(cfg.get("budget_pool"))
+            if pooled:
+                # one agent for all budgets of the experiment: each training season draws one of
+                # them, and the tests use every one (batched trainer only, ditrl.batch.run)
+                cfg = {**cfg, "budget_pool": [float(b) for b in budgets]}
+                job_budgets = [None]
             job_seeds = seeds[:1] if is_rule else seeds   # rules are deterministic
             for budget, years, seed in itertools.product(job_budgets, year_sets, job_seeds):
                 year_tag = f"_y{years[0]}" if years else ""
+                budget_tag = "Bpool" if pooled else _budget_tag(budget)
                 jobs.append(Job(experiment=experiment,
-                                id=f"{site.name}_{_budget_tag(budget)}_{method}{year_tag}_s{seed}",
+                                id=f"{site.name}_{budget_tag}_{method}{year_tag}_s{seed}",
                                 kind="rule" if is_rule else "drl", site=site.name, seed=seed,
                                 budget=budget, method=method, config=cfg, train_years=years))
         return jobs

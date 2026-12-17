@@ -1,0 +1,360 @@
+"""The PPO update of ditrl.batch.ppo as one compiled function, parallel over agents.
+
+torch spends most of an update on the fixed cost of many small operations. Here each agent's minibatch update (forward pass, the gradients of the clipped surrogate and the value loss written out by hand, gradient-norm clipping and Adam) runs as one compiled loop, and the agents run on all cores at once. An agent has about 10,000 parameters, which stay in the processor's cache for its whole update.
+
+Parameters of all agents live in flat float32 arrays, one row per agent (`Layout` gives the offset of every weight and bias), so that torch can read the same memory for sampling actions. `ditrl batch check` compares this update with torch's automatic gradients.
+
+The entropy bonus is not implemented: every method of the plan uses ent_coef 0, and a group with another value is refused.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+from numba import njit, prange
+
+from ditrl.batch.ppo import ADAM_EPS
+
+LOG_2PI = math.log(2 * math.pi)
+
+
+class Layout:
+    """Offsets of the weights W[in, out] and biases b[out] of an MLP in a flat parameter row."""
+
+    def __init__(self, sizes: list[int]):
+        self.sizes = np.array(sizes, np.int64)
+        offsets, at = [], 0
+        for i in range(len(sizes) - 1):
+            offsets.append((at, at + sizes[i] * sizes[i + 1]))   # W, then b
+            at += sizes[i] * sizes[i + 1] + sizes[i + 1]
+        self.offsets = np.array(offsets, np.int64)
+        self.size = at
+
+    def weight(self, flat: np.ndarray, layer: int) -> np.ndarray:
+        """View of W[layer] for every agent: [A, in, out]."""
+        w0, b0 = self.offsets[layer]
+        return flat[:, w0:b0].reshape(flat.shape[0], self.sizes[layer], self.sizes[layer + 1])
+
+    def bias(self, flat: np.ndarray, layer: int) -> np.ndarray:
+        _, b0 = self.offsets[layer]
+        return flat[:, b0:b0 + self.sizes[layer + 1]]
+
+
+@njit(cache=True)
+def _forward(x, flat, sizes, offsets):
+    """MLP forward for a minibatch x[bs, in]. Returns the output of the last layer (no
+    activation) and the input of every layer (x, then the tanh outputs), for the backward pass."""
+    acts = [x]
+    h = x
+    n_layers = offsets.shape[0]
+    for layer in range(n_layers):
+        w0, b0 = offsets[layer]
+        n_in, n_out = sizes[layer], sizes[layer + 1]
+        w = flat[w0:b0].reshape(n_in, n_out)
+        b = flat[b0:b0 + n_out]
+        z = np.dot(h, w)
+        for i in range(z.shape[0]):
+            for j in range(n_out):
+                z[i, j] += b[j]
+        if layer < n_layers - 1:
+            h = np.tanh(z)
+            acts.append(h)
+        else:
+            h = z
+    return h, acts
+
+
+@njit(cache=True)
+def _backward(delta, flat, grad, sizes, offsets, acts):
+    """Gradients of the MLP parameters for the output gradient delta[bs, out], added to grad."""
+    n_layers = offsets.shape[0]
+    for layer in range(n_layers - 1, -1, -1):
+        w0, b0 = offsets[layer]
+        n_in, n_out = sizes[layer], sizes[layer + 1]
+        a = acts[layer]
+        gw = np.dot(a.T, delta)
+        grad[w0:b0] += gw.reshape(n_in * n_out)
+        for j in range(n_out):
+            s = np.float32(0.0)
+            for i in range(delta.shape[0]):
+                s += delta[i, j]
+            grad[b0 + j] += s
+        if layer > 0:
+            w = flat[w0:b0].reshape(n_in, n_out)
+            back = np.dot(delta, w.T)
+            for i in range(back.shape[0]):
+                for j in range(n_in):
+                    back[i, j] *= np.float32(1.0) - a[i, j] * a[i, j]
+            delta = back
+
+
+@njit(parallel=True, cache=True)
+def update(pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets,
+           m_pi, v_pi, m_vf, v_vf, m_ls, v_ls, adam_steps,
+           obs, actions_d, actions_c, old_logp, adv_all, ret_all, masks, has_masks, continuous,
+           orders, batch_size, clip_range, vf_coef, max_grad_norm, lr, eps, active):
+    """n_epochs x minibatches of PPO for every active agent (orders[A, epochs, N] holds each
+    agent's sample order per epoch)."""
+    n_agents = pi.shape[0]
+    n_epochs = orders.shape[1]
+    n = orders.shape[2]
+    b1, b2 = 0.9, 0.999
+    for a in prange(n_agents):
+        if not active[a]:
+            continue
+        g_pi = np.empty(pi.shape[1], np.float32)
+        g_vf = np.empty(vf.shape[1], np.float32)
+        g_ls = np.empty(log_std.shape[1], np.float32)
+        n_act = pi_sizes[-1]
+        for epoch in range(n_epochs):
+            for start in range(0, n, batch_size):
+                stop = min(start + batch_size, n)
+                bs = stop - start
+                idx = orders[a, epoch, start:stop]
+                x = np.empty((bs, obs.shape[2]), np.float32)
+                for i in range(bs):
+                    x[i] = obs[a, idx[i]]
+                g_pi[:] = 0.0
+                g_vf[:] = 0.0
+                g_ls[:] = 0.0
+                # advantages normalized over the minibatch (unbiased standard deviation)
+                advs = np.empty(bs, np.float32)
+                for i in range(bs):
+                    advs[i] = adv_all[a, idx[i]]
+                if bs > 1:
+                    mean = advs.mean()
+                    var = np.float32(0.0)
+                    for i in range(bs):
+                        var += (advs[i] - mean) ** 2
+                    sd = np.sqrt(var / (bs - 1))
+                    for i in range(bs):
+                        advs[i] = (advs[i] - mean) / (sd + np.float32(1e-8))
+                # policy: log-probability of the stored action, its gradient wrt the head
+                out, acts_pi = _forward(x, pi[a], pi_sizes, pi_offsets)
+                delta = np.zeros((bs, n_act), np.float32)
+                std = np.exp(log_std[a])
+                for i in range(bs):
+                    k = idx[i]
+                    if continuous:
+                        lp = np.float32(0.0)
+                        for j in range(n_act):
+                            z = (actions_c[a, k, j] - out[i, j]) / std[j]
+                            lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
+                    else:
+                        mx = np.float32(-3.0e38)
+                        for j in range(n_act):
+                            if has_masks and not masks[a, k, j]:
+                                out[i, j] = np.float32(-1e8)
+                            mx = max(mx, out[i, j])
+                        s = np.float32(0.0)
+                        for j in range(n_act):
+                            s += np.exp(out[i, j] - mx)
+                        lse = mx + np.log(s)
+                        lp = out[i, actions_d[a, k]] - lse
+                    ratio = np.exp(lp - old_logp[a, k])
+                    s1 = advs[i] * ratio
+                    lo = np.float32(1.0 - clip_range)
+                    hi = np.float32(1.0 + clip_range)
+                    s2 = advs[i] * min(max(ratio, lo), hi)
+                    # d(-mean(min(s1, s2)))/d logp: the unclipped branch passes the gradient
+                    g = -advs[i] * ratio / bs if s1 <= s2 else np.float32(0.0)
+                    if continuous:
+                        for j in range(n_act):
+                            diff = actions_c[a, k, j] - out[i, j]
+                            delta[i, j] = g * diff / (std[j] * std[j])
+                            g_ls[j] += g * (diff * diff / (std[j] * std[j]) - np.float32(1.0))
+                    else:
+                        for j in range(n_act):
+                            p = np.exp(out[i, j] - lse)
+                            onehot = np.float32(1.0) if j == actions_d[a, k] else np.float32(0.0)
+                            delta[i, j] = g * (onehot - p)
+                _backward(delta, pi[a], g_pi, pi_sizes, pi_offsets, acts_pi)
+                # value: vf_coef * mean((returns - values)^2)
+                values, acts_vf = _forward(x, vf[a], vf_sizes, vf_offsets)
+                dv = np.empty((bs, 1), np.float32)
+                for i in range(bs):
+                    dv[i, 0] = np.float32(vf_coef * 2.0 / bs) * (values[i, 0] - ret_all[a, idx[i]])
+                _backward(dv, vf[a], g_vf, vf_sizes, vf_offsets, acts_vf)
+                # one gradient norm over all parameters of the agent, clipped as torch does
+                sq = np.float32(0.0)
+                for j in range(g_pi.shape[0]):
+                    sq += g_pi[j] * g_pi[j]
+                for j in range(g_vf.shape[0]):
+                    sq += g_vf[j] * g_vf[j]
+                if continuous:
+                    for j in range(g_ls.shape[0]):
+                        sq += g_ls[j] * g_ls[j]
+                coef = min(np.float32(max_grad_norm) / (np.sqrt(sq) + np.float32(1e-6)),
+                           np.float32(1.0))
+                adam_steps[a] += 1
+                t = adam_steps[a]
+                bias1 = 1.0 - b1 ** t
+                bias2 = 1.0 - b2 ** t
+                step_size = np.float32(lr / bias1)
+                root2 = np.float32(math.sqrt(bias2))
+                _adam(pi[a], g_pi, m_pi[a], v_pi[a], coef, b1, b2, step_size, root2, eps)
+                _adam(vf[a], g_vf, m_vf[a], v_vf[a], coef, b1, b2, step_size, root2, eps)
+                if continuous:
+                    _adam(log_std[a], g_ls, m_ls[a], v_ls[a], coef, b1, b2, step_size, root2, eps)
+
+
+@njit(cache=True)
+def _adam(p, g, m, v, coef, b1, b2, step_size, root2, eps):
+    for j in range(p.shape[0]):
+        gj = g[j] * coef
+        m[j] = np.float32(b1) * m[j] + np.float32(1.0 - b1) * gj
+        v[j] = np.float32(b2) * v[j] + np.float32(1.0 - b2) * gj * gj
+        p[j] -= step_size * m[j] / (np.sqrt(v[j]) / root2 + np.float32(eps))
+
+
+class FusedAgents:
+    """ditrl.batch.ppo.Agents with the compiled update: the same initialization and sampling
+    (torch reads the flat parameter rows through views), `update` runs `update` above."""
+
+    def __init__(self, n_obs: int, n_actions: int, continuous: bool, cfg, seeds: list[int]):
+        import torch
+
+        from ditrl.batch.ppo import Agents
+        if cfg.ent_coef != 0.0:
+            raise ValueError("the compiled update has no entropy bonus (ent_coef must be 0)")
+        ref = Agents(n_obs, n_actions, continuous, cfg, seeds)
+        self.cfg, self.continuous, self.n_agents = cfg, continuous, len(seeds)
+        hidden = list(cfg.net_arch)
+        self.pi_layout = Layout([n_obs, *hidden, n_actions])
+        self.vf_layout = Layout([n_obs, *hidden, 1])
+        self.pi_flat = np.zeros((self.n_agents, self.pi_layout.size), np.float32)
+        self.vf_flat = np.zeros((self.n_agents, self.vf_layout.size), np.float32)
+        self.log_std = ref.log_std.detach().numpy().copy()
+        for flat, layout, stack in ((self.pi_flat, self.pi_layout, ref.pi),
+                                    (self.vf_flat, self.vf_layout, ref.vf)):
+            for i, (w, b) in enumerate(stack.layers):
+                layout.weight(flat, i)[:] = w.detach().numpy()
+                layout.bias(flat, i)[:] = b.detach().numpy()
+            # torch views on the same memory, for sampling actions
+            stack.layers = [(torch.from_numpy(layout.weight(flat, i)),
+                             torch.from_numpy(layout.bias(flat, i)))
+                            for i in range(len(stack.layers))]
+        ref.log_std = torch.from_numpy(self.log_std)
+        self.ref = ref
+        self.m_pi, self.v_pi = np.zeros_like(self.pi_flat), np.zeros_like(self.pi_flat)
+        self.m_vf, self.v_vf = np.zeros_like(self.vf_flat), np.zeros_like(self.vf_flat)
+        self.m_ls, self.v_ls = np.zeros_like(self.log_std), np.zeros_like(self.log_std)
+        self.adam_steps = np.zeros(self.n_agents, np.int64)
+        self.rng = np.random.default_rng(int(seeds[0]) + 12345)
+
+    def act(self, obs, masks, deterministic: bool = False):
+        """As Agents.act, compiled (see `act`), with random numbers from this group's generator."""
+        import torch
+        o = np.ascontiguousarray(obs.numpy(), np.float32)
+        n_agents, n = o.shape[0], o.shape[1]
+        n_act = int(self.pi_layout.sizes[-1])
+        has_masks = masks is not None
+        m = masks.numpy() if has_masks else np.zeros((n_agents, 1, 1), np.bool_)
+        uniforms = self.rng.random((n_agents, n), dtype=np.float32)
+        normals = (self.rng.standard_normal((n_agents, n, n_act), dtype=np.float32)
+                   if self.continuous else np.zeros((n_agents, 1, 1), np.float32))
+        actions_d = np.zeros((n_agents, n), np.int64)
+        actions_c = np.zeros((n_agents, n, n_act), np.float32)
+        log_probs = np.zeros((n_agents, n), np.float32)
+        values = np.zeros((n_agents, n), np.float32)
+        act(self.pi_flat, self.vf_flat, self.log_std, self.pi_layout.sizes, self.pi_layout.offsets,
+            self.vf_layout.sizes, self.vf_layout.offsets, o, m, has_masks, self.continuous,
+            deterministic, uniforms, normals, actions_d, actions_c, log_probs, values)
+        actions = actions_c if self.continuous else actions_d
+        return torch.from_numpy(actions), torch.from_numpy(log_probs), torch.from_numpy(values)
+
+    def value(self, obs):
+        return self.ref.value(obs)
+
+    def update(self, rollout: dict, active, generator) -> dict:
+        import torch
+        cfg = self.cfg
+        obs = rollout["obs"].numpy()
+        n_agents, n = obs.shape[0], obs.shape[1]
+        seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator))
+        rng = np.random.default_rng(seed)
+        orders = np.argsort(rng.random((n_agents, cfg.n_epochs, n)), axis=2)
+        actions = rollout["actions"].numpy()
+        if self.continuous:
+            actions_c = np.ascontiguousarray(actions, np.float32)
+            actions_d = np.zeros((n_agents, 1), np.int64)
+        else:
+            actions_d = np.ascontiguousarray(actions, np.int64)
+            actions_c = np.zeros((n_agents, 1, 1), np.float32)
+        has_masks = "masks" in rollout
+        masks = rollout["masks"].numpy() if has_masks else np.zeros((n_agents, 1, 1), np.bool_)
+        update(self.pi_flat, self.vf_flat, self.log_std, self.pi_layout.sizes,
+               self.pi_layout.offsets, self.vf_layout.sizes, self.vf_layout.offsets,
+               self.m_pi, self.v_pi, self.m_vf, self.v_vf, self.m_ls, self.v_ls, self.adam_steps,
+               np.ascontiguousarray(obs, np.float32), actions_d, actions_c,
+               np.ascontiguousarray(rollout["log_probs"].numpy(), np.float32),
+               np.ascontiguousarray(rollout["advantages"].numpy(), np.float32),
+               np.ascontiguousarray(rollout["returns"].numpy(), np.float32), masks, has_masks,
+               self.continuous, orders, cfg.batch_size, cfg.clip_range, cfg.vf_coef,
+               cfg.max_grad_norm, cfg.learning_rate, ADAM_EPS,
+               np.ascontiguousarray(np.asarray(active), np.bool_))
+        return {}
+
+
+@njit(parallel=True, cache=True)
+def act(pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks, has_masks,
+        continuous, deterministic, uniforms, normals, actions_d, actions_c, log_probs, values):
+    """Actions, their log-probabilities and the values for obs[A, N, n_obs] of every agent: the
+    policy's sampling of ditrl.batch.ppo.Agents.act, with the random numbers given
+    (uniforms[A, N] for a discrete, normals[A, N, n_act] for a continuous action)."""
+    for a in prange(pi.shape[0]):
+        act_agent(a, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks,
+                  has_masks, continuous, deterministic, uniforms, normals, actions_d, actions_c,
+                  log_probs, values)
+
+
+@njit(cache=True)
+def act_agent(a, pi, vf, log_std, pi_sizes, pi_offsets, vf_sizes, vf_offsets, obs, masks,
+              has_masks, continuous, deterministic, uniforms, normals, actions_d, actions_c,
+              log_probs, values):
+    """`act` for agent a."""
+    x = np.ascontiguousarray(obs[a])
+    out, _ = _forward(x, pi[a], pi_sizes, pi_offsets)
+    v, _ = _forward(x, vf[a], vf_sizes, vf_offsets)
+    n_act = out.shape[1]
+    for i in range(x.shape[0]):
+        values[a, i] = v[i, 0]
+        if continuous:
+            lp = np.float32(0.0)
+            for j in range(n_act):
+                std = np.exp(log_std[a, j])
+                z = np.float32(0.0) if deterministic else normals[a, i, j]
+                actions_c[a, i, j] = out[i, j] + std * z
+                lp += -np.float32(0.5) * z * z - log_std[a, j] - np.float32(0.5 * LOG_2PI)
+            log_probs[a, i] = lp
+        else:
+            mx = np.float32(-3.0e38)
+            for j in range(n_act):
+                if has_masks and not masks[a, i, j]:
+                    out[i, j] = np.float32(-1e8)
+                mx = max(mx, out[i, j])
+            s = np.float32(0.0)
+            for j in range(n_act):
+                s += np.exp(out[i, j] - mx)
+            lse = mx + np.log(s)
+            if deterministic:
+                pick = 0
+                for j in range(1, n_act):
+                    if out[i, j] > out[i, pick]:
+                        pick = j
+            else:   # inverse transform of one uniform number
+                u = uniforms[a, i]
+                c = np.float32(0.0)
+                pick = n_act - 1
+                for j in range(n_act):
+                    if has_masks and not masks[a, i, j]:
+                        continue
+                    c += np.exp(out[i, j] - lse)
+                    if u < c:
+                        pick = j
+                        break
+                while has_masks and not masks[a, i, pick]:   # rounding left u above c
+                    pick -= 1
+            actions_d[a, i] = pick
+            log_probs[a, i] = out[i, pick] - lse

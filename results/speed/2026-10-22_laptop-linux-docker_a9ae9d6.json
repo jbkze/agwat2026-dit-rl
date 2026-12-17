@@ -1,0 +1,242 @@
+{
+  "machine": {
+    "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.36",
+    "processor": "",
+    "cpu_count": 16,
+    "numba_threads": 16,
+    "numba_threading_layer": "default",
+    "commit": "a9ae9d6"
+  },
+  "settings": {
+    "site": "nebraska",
+    "fork_seasons": 30,
+    "batch_sizes": [
+      1,
+      64,
+      1024,
+      4096,
+      16384
+    ],
+    "threads": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "interval": 5,
+    "depths": [
+      0,
+      1,
+      2,
+      3,
+      5,
+      8,
+      13,
+      21,
+      34
+    ],
+    "seed": 0
+  },
+  "golden": {
+    "reference_seasons_differing_from_git_digest": 385,
+    "ports_identical": true,
+    "compiled_step_identical": true
+  },
+  "fork": {
+    "seconds_per_season": 0.055043072099996,
+    "seasons_per_second": 18.167590613098657
+  },
+  "start_states_seconds_per_year": 0.045211714114287004,
+  "compiled": [
+    {
+      "batch": 1,
+      "threads": 1,
+      "setup_seconds_per_season": 0.00023254899997482426,
+      "simulation_seconds_per_season": 0.03893805300003805,
+      "seasons_per_second": 25.68181824599763,
+      "times_the_fork": 1.4136061733734404,
+      "same_as_fork": null
+    },
+    {
+      "batch": 64,
+      "threads": 1,
+      "setup_seconds_per_season": 0.00020764428125019663,
+      "simulation_seconds_per_season": 0.001781114250000826,
+      "seasons_per_second": 561.4462968894535,
+      "times_the_fork": 30.90372899996195,
+      "same_as_fork": true
+    },
+    {
+      "batch": 64,
+      "threads": 2,
+      "setup_seconds_per_season": 0.00019919301562509872,
+      "simulation_seconds_per_season": 0.0010621131562515984,
+      "seasons_per_second": 941.519266675118,
+      "times_the_fork": 51.824112879133885,
+      "same_as_fork": true
+    },
+    {
+      "batch": 64,
+      "threads": 4,
+      "setup_seconds_per_season": 0.00014806414062462636,
+      "simulation_seconds_per_season": 0.0008518602499982819,
+      "seasons_per_second": 1173.9014703433068,
+      "times_the_fork": 64.61514327039795,
+      "same_as_fork": true
+    },
+    {
+      "batch": 64,
+      "threads": 8,
+      "setup_seconds_per_season": 0.00016077581249973605,
+      "simulation_seconds_per_season": 0.0008597903906242266,
+      "seasons_per_second": 1163.074175874399,
+      "times_the_fork": 64.01917572029798,
+      "same_as_fork": true
+    },
+    {
+      "batch": 64,
+      "threads": 16,
+      "setup_seconds_per_season": 0.00016245021874894405,
+      "simulation_seconds_per_season": 0.0008717817968779684,
+      "seasons_per_second": 1147.0760270301669,
+      "times_the_fork": 63.138588459998445,
+      "same_as_fork": true
+    },
+    {
+      "batch": 1024,
+      "threads": 1,
+      "setup_seconds_per_season": 0.00010123332617184566,
+      "simulation_seconds_per_season": 0.0010343370625001125,
+      "seasons_per_second": 966.8028307744133,
+      "times_the_fork": 53.21579792079626,
+      "same_as_fork": true
+    },
+    {
+      "batch": 1024,
+      "threads": 2,
+      "setup_seconds_per_season": 0.00011605472363274139,
+      "simulation_seconds_per_season": 0.0005981825332030954,
+      "seasons_per_second": 1671.730524536194,
+      "times_the_fork": 92.01718379380986,
+      "same_as_fork": true
+    },
+    {
+      "batch": 1024,
+      "threads": 4,
+      "setup_seconds_per_season": 0.00010009022363277609,
+      "simulation_seconds_per_season": 0.0003921819648438074,
+      "seasons_per_second": 2549.8367840506526,
+      "times_the_fork": 140.35084994772203,
+      "same_as_fork": true
+    },
+    {
+      "batch": 1024,
+      "threads": 8,
+      "setup_seconds_per_season": 0.00011142098632821451,
+      "simulation_seconds_per_season": 0.00026154095410158007,
+      "seasons_per_second": 3823.4929723916557,
+      "times_the_fork": 210.45679935318194,
+      "same_as_fork": true
+    },
+    {
+      "batch": 1024,
+      "threads": 16,
+      "setup_seconds_per_season": 0.00010132736132817399,
+      "simulation_seconds_per_season": 0.00023676450585941033,
+      "seasons_per_second": 4223.606052647922,
+      "times_the_fork": 232.4802524778791,
+      "same_as_fork": true
+    },
+    {
+      "batch": 4096,
+      "threads": 1,
+      "setup_seconds_per_season": 0.00010029345483397734,
+      "simulation_seconds_per_season": 0.0011132589526366976,
+      "seasons_per_second": 898.2636049155954,
+      "times_the_fork": 49.44318837017144,
+      "same_as_fork": true
+    },
+    {
+      "batch": 4096,
+      "threads": 2,
+      "setup_seconds_per_season": 0.00012136390795897123,
+      "simulation_seconds_per_season": 0.0005524527993163719,
+      "seasons_per_second": 1810.1093907704724,
+      "times_the_fork": 99.63398170505894,
+      "same_as_fork": true
+    },
+    {
+      "batch": 4096,
+      "threads": 4,
+      "setup_seconds_per_season": 0.00012635759204099317,
+      "simulation_seconds_per_season": 0.00036479162670899345,
+      "seasons_per_second": 2741.290991302642,
+      "times_the_fork": 150.88907768134084,
+      "same_as_fork": true
+    },
+    {
+      "batch": 4096,
+      "threads": 8,
+      "setup_seconds_per_season": 0.00010019545410155928,
+      "simulation_seconds_per_season": 0.0002308682546386942,
+      "seasons_per_second": 4331.474682671235,
+      "times_the_fork": 238.41767325758013,
+      "same_as_fork": true
+    },
+    {
+      "batch": 4096,
+      "threads": 16,
+      "setup_seconds_per_season": 0.00011589435791015124,
+      "simulation_seconds_per_season": 0.00031876745849612753,
+      "seasons_per_second": 3137.0830784226623,
+      "times_the_fork": 172.67469006929602,
+      "same_as_fork": true
+    },
+    {
+      "batch": 16384,
+      "threads": 1,
+      "setup_seconds_per_season": 0.00012406109338379545,
+      "simulation_seconds_per_season": 0.001024296378601075,
+      "seasons_per_second": 976.2799331241827,
+      "times_the_fork": 53.73744674873366,
+      "same_as_fork": true
+    },
+    {
+      "batch": 16384,
+      "threads": 2,
+      "setup_seconds_per_season": 0.00013729370513915207,
+      "simulation_seconds_per_season": 0.0005955246092529398,
+      "seasons_per_second": 1679.1917318991357,
+      "times_the_fork": 92.42787156864128,
+      "same_as_fork": true
+    },
+    {
+      "batch": 16384,
+      "threads": 4,
+      "setup_seconds_per_season": 0.00013199172210692778,
+      "simulation_seconds_per_season": 0.0003181365352172977,
+      "seasons_per_second": 3143.3044913152376,
+      "times_the_fork": 173.01713574770588,
+      "same_as_fork": true
+    },
+    {
+      "batch": 16384,
+      "threads": 8,
+      "setup_seconds_per_season": 0.00013973273236084216,
+      "simulation_seconds_per_season": 0.0002086172982788126,
+      "seasons_per_second": 4793.46635322408,
+      "times_the_fork": 263.84711408941797,
+      "same_as_fork": true
+    },
+    {
+      "batch": 16384,
+      "threads": 16,
+      "setup_seconds_per_season": 0.00011599752246092832,
+      "simulation_seconds_per_season": 0.0002717975017700186,
+      "seasons_per_second": 3679.2096817951983,
+      "times_the_fork": 202.51500378605647,
+      "same_as_fork": true
+    }
+  ]
+}

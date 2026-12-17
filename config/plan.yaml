@@ -176,6 +176,113 @@ oracle:
     first_day: 5
     end_margin_days: 20
 
+# --- Reference seasons of the crop model -----------------------------------------------------------
+# Compiled ports of AquaCrop functions (src/ditrl/compiled/) must reproduce the pinned fork exactly.
+#   ditrl golden record              daily model state and outputs of these seasons, fork only
+#   ditrl golden compare [--ports]   the same seasons with compiled ports, compared day by day
+# A season starts like a DRL season (sites.py). On every `every`-th day from the first decision on,
+# the pattern applies its depth, or a depth drawn from `depths` when it lists several; with a
+# budget, irrigation stops once the budget is used up. The full file is rebuilt from the pinned
+# fork, so only its digest (one checksum per season) is in git.
+golden:
+  file: data/golden/seasons.npz
+  digest: data/golden/digest.csv
+  sites:                       # site of the plan, optionally changed (from: site, key: value)
+    tunis: {}
+    tunis_rain: {from: tunis, rain: true}   # Tunis with its real rain, for the rain branches
+    nebraska: {year_step: 5}                # every 5th year of the series
+  patterns:
+    none:                {every: 1, depths: [0]}
+    small_every_5_days:  {every: 5, depths: [10]}
+    daily:               {every: 1, depths: [3]}
+    large_every_3_days:  {every: 3, depths: [60]}
+    random_every_5_days: {every: 5, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34], seed: 0}
+    random_daily:        {every: 1, depths: [0, 0, 0, 2, 5, 10, 25], seed: 1}
+    budget_used_up:      {every: 5, depths: [34], budget: 200}
+
+# --- GET-OPTIS oracle --------------------------------------------------------------------------------
+#   ditrl [--runs DIR] getoptis oracle [--workers N]     DIR/getoptis/cases.jsonl, resumable
+# The best schedule of every year with the year's weather known (EA-DS), found by GET-OPTIS
+# (src/ditrl/getoptis.py, the port of the MATLAB code) on the compiled crop model, for every context,
+# year and budget, in two action spaces:
+#   continuous   GET-OPTIS as it is: events on any day, volumes between minvol and maxvol
+#   agents       the same search, its schedule decoded onto the agents' decisions: every `interval`
+#                days from the first decision day on, the largest allowed depth not above the water
+#                scheduled since the last decision (the rest carries over)
+# Each case gets rounds of `runs.round` GET-OPTIS runs until the best value has risen by at most
+# `runs.converged_within` t/ha in the last round, at most `runs.max` runs. Single events are not
+# capped (max_irr), as for the agents; AquaCrop's default of 25 mm kept GET-OPTIS below the
+# manuscript's values (2026-10-22).
+getoptis_oracle:
+  contexts:
+    tunis:      {site: tunis, years: [1979, 2001]}        # tunis_climate.txt ends on 2002-05-31
+    tunis_rain: {site: tunis, rain: true, years: [1979, 2001]}
+    nebraska:   {site: nebraska, years: [1995, 2094]}
+  # median water of the plan's full_irrigation rule over these years (2026-10-22)
+  demand_mm: {tunis: 952, tunis_rain: 897, nebraska: 438}
+  demand_shares: [0.15, 0.3, 0.5, 0.8]
+  fixed_budgets: site         # and every non-zero budget of the site, as in the experiments
+  season_days: {tunis: 134, tunis_rain: 134, nebraska: 150}   # days in which events may fall
+  actions:
+    continuous: {}
+    agents: {interval: 5, first_day: 1, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]}
+  settings: {popsize: 100, endgen: 200, stagnation: 20}
+  max_irr: 1000
+  runs: {round: 10, max: 100, converged_within: 0.02}
+  # season states kept per case for the agents' action space, by the decisions that led to them
+  # (about 1 kB each); a schedule continues from the state after its longest known first decisions
+  state_cache: 200000
+
+# --- CMA-ES oracle ---------------------------------------------------------------------------------
+#   ditrl cma oracle [--workers N] [--limit N] [--shard I/N]   writes runs/cma/cases.jsonl
+# The best schedule of every year with the year's weather known, found by pycma's BIPOP-CMA-ES
+# (src/ditrl/cma_oracle.py) on the compiled crop model, for the contexts, budget shares and action
+# spaces of the training ablation. One run searches `cma.events_per_max * ceil(budget /
+# cma.event_mm)` events, each a day in the first `season_days` and a depth up to `cma.event_mm`; a
+# schedule above the budget is scaled down to it before it is simulated, so every simulated schedule
+# keeps the budget. A run stops after `cma.evaluations` simulations (plus at most one population).
+# The action spaces with an interval decode the schedule onto the agents' decisions as in
+# getoptis_oracle; `max_depth` instead of `depths` is the continuous action 0..max_depth.
+# Each case gets rounds of `runs.round` runs until the best value has risen by at most
+# `runs.converged_within` t/ha in the last round, at most `runs.max` runs.
+cma_oracle:
+  contexts:
+    tunis:        {site: tunis, years: [1979, 2001]}
+    tunis_rain:   {site: tunis, rain: true, years: [1979, 2001]}
+    nebraska:     {site: nebraska, years: [1995, 2094]}
+    nebraska_dry: {site: nebraska, rain: false, years: [1995, 2094]}
+  # median water of the plan's full_irrigation rule over these years (nebraska_dry 2026-10-24)
+  demand_mm: {tunis: 952, tunis_rain: 897, nebraska: 438, nebraska_dry: 666}
+  demand_shares: [0.15, 0.3, 0.5, 0.8]
+  fixed_budgets: none
+  season_days: {tunis: 134, tunis_rain: 134, nebraska: 150, nebraska_dry: 150}
+  actions:
+    continuous: {}
+    agents:            {interval: 5, first_day: 1, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]}
+    agents_1d:         {interval: 1, first_day: 1, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]}
+    agents_3d:         {interval: 3, first_day: 1, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]}
+    agents_7d:         {interval: 7, first_day: 1, depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]}
+    agents_continuous: {interval: 5, first_day: 1, max_depth: 34}
+  cma: {event_mm: 50, events_per_max: 2, sigma0: 0.3, restarts: 9, evaluations: 20000,
+        batch_rows: 1024}   # batch_rows: schedules per simulation call, keeps the state cache small
+  max_irr: 1000
+  runs: {round: 5, max: 50, converged_within: 0.02}
+  state_cache: 200000
+
+# --- Speed of the crop model -----------------------------------------------------------------------
+#   ditrl [--runs DIR] speed [--with-golden]   seasons per second, the fork against the compiled
+#                                              daily step; writes DIR/speed/speed.json
+# Every season gets a random depth from `depths` every `interval` days, as in the DRL environment.
+# The fork and the compiled step get the same decisions, and their final yields must be identical.
+speed:
+  site: nebraska
+  fork_seasons: 30          # seasons through the fork, one at a time
+  batch_sizes: [1, 64, 1024, 4096, 16384]
+  threads: [1, 2, 4, 8, 16]
+  interval: 5
+  depths: [0, 1, 2, 3, 5, 8, 13, 21, 34]
+  seed: 0
+
 # --- Experiments -----------------------------------------------------------------------------------
 # kind: methods (DRL trainings and rules), oracle, or evaluate (trained models again, with noise).
 # seeds: inclusive range [first, last], or one range per site. budgets: list, or all (site budgets).

@@ -20,3 +20,9 @@ CLAUDE.md
 .idea/
 Thumbs.db
 .DS_Store
+
+# reference seasons of the crop model: rebuilt by `ditrl golden record`, only the digest is in git
+data/golden/*.npz
+
+# reference trainings of the batched trainer: machine-dependent, rebuilt by `ditrl batch regress record`
+data/regress/

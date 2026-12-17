@@ -1,0 +1,110 @@
+"""Daily rainfall partition, compiled: a line-by-line port of
+`aquacrop.solution.rainfall_partition` (fork 818b781).
+
+Rain is split into surface runoff and infiltration with the curve number method, the curve number
+adjusted for the wetness of the top soil. Every arithmetic operation keeps the order of the fork,
+because the results must match it bit for bit.
+
+The fork caps the cumulative compartment depths `dzsum` of the soil profile at the curve number
+depth in place, so the change persists into every later call and every other function that reads
+the profile. The port changes the same array in the same way.
+"""
+
+import numpy as np
+from numba import b1, f8, i8, njit
+
+from ditrl.compiled.pyfloat import c_pow  # CPython's ** (see pyfloat)
+
+PROFILE = f8[:]  # one value per soil compartment
+
+SIGNATURE = (
+    f8, f8[:], i8,               # precipitation, th, days submerged
+    b1, b1, f8, f8,              # field: runoff inhibited, bunds, bund height, curve number change
+    f8, f8, f8, i8,              # soil: curve number, adjust it?, its depth, number of compartments
+    PROFILE, PROFILE, PROFILE,   # dzsum (changed in place, as in the fork), th_wp, th_fc
+)
+
+
+@njit(SIGNATURE, cache=True)
+def rainfall_partition(precipitation, th, day_submerged, sr_inhb, bunds, z_bund, cn_adj_pct,
+                       soil_cn, adj_cn, z_cn, n_comp, dzsum, th_wp, th_fc):
+    """Runoff and infiltration (mm) of one day, and the number of days the field is submerged,
+    as the fork returns them."""
+    if (sr_inhb == False) and ((bunds == False) or (z_bund < 0.001)):  # noqa: E712
+        # surface runoff is not inhibited and no bunds are on the field
+        day_submerged = 0
+        cn = soil_cn * (1 + (cn_adj_pct / 100))
+        if adj_cn == 1:
+            # bounds of the curve number for dry and wet soil (round: half to even, as CPython)
+            cn_bot = round(
+                1.4 * (np.exp(-14 * np.log(10)))
+                + (0.507 * cn)
+                - (0.00374 * c_pow(cn, 2.0))
+                + (0.0000867 * c_pow(cn, 3.0))
+            )
+            cn_top = round(
+                5.6 * (np.exp(-14 * np.log(10)))
+                + (2.33 * cn)
+                - (0.0209 * c_pow(cn, 2.0))
+                + (0.000076 * c_pow(cn, 3.0))
+            )
+            # compartments that cover the depth of top soil used to adjust the curve number
+            n_deeper = 0
+            for ii in range(dzsum.shape[0]):
+                if dzsum[ii] >= z_cn:
+                    n_deeper += 1
+            if n_deeper == 0:
+                comp_sto = n_comp
+            else:
+                comp_sto = n_comp - n_deeper
+            comp_sto += 1
+
+            # weighting factor of each compartment
+            xx = 0.0
+            wrel = np.zeros(comp_sto)
+            for ii in range(comp_sto):
+                if dzsum[ii] > z_cn:
+                    dzsum[ii] = z_cn
+                wx = 1.016 * (1 - np.exp(-4.16 * (dzsum[ii] / z_cn)))
+                wrel[ii] = wx - xx
+                if wrel[ii] < 0:
+                    wrel[ii] = 0.0
+                elif wrel[ii] > 1:
+                    wrel[ii] = 1.0
+                xx = wx
+
+            # relative wetness of the top soil
+            wet_top = 0.0
+            for ii in range(comp_sto):
+                th_ii = th[ii] if th[ii] > th_wp[ii] else th_wp[ii]  # Python's max(th_wp, th)
+                wet_top = wet_top + (wrel[ii] * ((th_ii - th_wp[ii]) / (th_fc[ii] - th_wp[ii])))
+            if wet_top > 1:
+                wet_top = 1.0
+            elif wet_top < 0:
+                wet_top = 0.0
+
+            cn = float(round(cn_bot + (cn_top - cn_bot) * wet_top))
+
+        # runoff and infiltration (mm)
+        s = (25400 / cn) - 254
+        term = precipitation - ((5 / 100) * s)
+        if term <= 0:
+            runoff = 0.0
+            infl = precipitation
+        else:
+            runoff = c_pow(term, 2.0) / (precipitation + (1 - (5 / 100)) * s)
+            infl = precipitation - runoff
+    else:
+        # bunds on the field, so no surface runoff
+        runoff = 0.0
+        infl = precipitation
+
+    return runoff, infl, day_submerged
+
+
+def call_from_fork(precipitation, th, day_submerged, sr_inhb, bunds, z_bund, cn_adj_pct,
+                   soil_cn, adj_cn, z_cn, n_comp, prof):
+    """Drop-in replacement with the fork's arguments: unpacks the profile and calls the port."""
+    return rainfall_partition(precipitation, th, day_submerged, sr_inhb, bunds, z_bund,
+                              cn_adj_pct, soil_cn, adj_cn, z_cn, n_comp,
+                              prof.dzsum, prof.th_wp, prof.th_fc)
